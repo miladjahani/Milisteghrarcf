@@ -583,7 +583,7 @@ export default function Members() {
         </p>
       </div>
 
-      {/* Members here belong to Cloudflare workers; the dedicated panel keeps
+      {/* Members here belong to Cloudflare workers.
           its own users, so point straight at it instead of duplicating them. */}
       <div className="glass-card p-5 flex items-start justify-between gap-4 flex-wrap">
         <div className="flex items-start gap-3 min-w-0">
@@ -596,9 +596,6 @@ export default function Members() {
             </p>
           </div>
         </div>
-        <Link to="/deployments?tab=panels" className="btn-secondary text-sm flex items-center gap-2">
-          <Cloud className="w-4 h-4" /> مدیریت پنل اختصاصی
-        </Link>
       </div>
 
       <div className="glass-card p-6 space-y-4">

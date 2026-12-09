@@ -166,11 +166,9 @@ export async function syncBotProfile(token: string, webAppUrl: string): Promise<
   await tg(token, 'setMyCommands', {
     commands: [
       { command: 'start', description: 'شروع و ساخت فضای اختصاصی شما' },
-      { command: 'deploy', description: 'استقرار ورکر یا پنل (Railway/Render)' },
+      { command: 'deploy', description: 'استقرار ورکر Mili روی کلودفلر' },
       { command: 'workers', description: 'ورکرهای خودتان' },
-      { command: 'panels', description: 'پنل‌های آمادهٔ استقرار' },
-      { command: 'servers', description: 'پنل‌های Railway و Render شما' },
-      { command: 'tokens', description: 'توکن‌های شما (Cloudflare/Railway/Render)' },
+      { command: 'tokens', description: 'توکن‌های Cloudflare شما' },
       { command: 'profile', description: 'توکن و لینک اختصاصی شما' },
       { command: 'recover', description: 'بازیابی و رفع فوری خطای ۱۱۰۱ ورکرها' },
       { command: 'update', description: 'به‌روزرسانی ورکرها به آخرین نسخه مخزن' },
@@ -181,9 +179,9 @@ export async function syncBotProfile(token: string, webAppUrl: string): Promise<
   })
   await tg(token, 'setMyDescription', {
     description:
-      'ربات عمومی استقرار — ورکر کلودفلر بسازید یا پنل را روی Railway/Render بالا بیاورید. هر کاربر فضای اختصاصی خودش (توکن و لینک یکتا) را دارد و استقرارها با توکن خودِ او انجام می‌شود.',
+      'ربات عمومی استقرار — ورکر Mili را روی حساب کلودفلر خودتان مستقر کنید. هر کاربر فضای اختصاصی خودش (توکن و لینک یکتا) را دارد و استقرارها با توکن خودِ او انجام می‌شود.',
   })
-  await tg(token, 'setMyShortDescription', { short_description: 'استقرار ورکر و پنل، با توکن خودتان.' })
+  await tg(token, 'setMyShortDescription', { short_description: 'استقرار ورکر Mili با توکن خودتان.' })
   await tg(token, 'setChatMenuButton', {
     menu_button: { type: 'web_app', text: 'باز کردن پنل', web_app: { url: webAppUrl } },
   })

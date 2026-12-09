@@ -11,7 +11,6 @@ import {
   ArrowRight, ChevronDown, ChevronUp, Lock, Layers, Zap, Link2,
 } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
-import PanelDeploys from '../components/PanelDeploys'
 import IpScanner from '../components/IpScanner'
 import { buildCfTokenUrl } from '../../shared/cf-token'
 import { buildClientSubUrl, subTargetsForSource, uuidPathSource, workerSourceKind } from '../../shared/worker-links'
@@ -181,20 +180,18 @@ function Sect({ title, icon, children }: { title: string; icon: React.ReactNode;
 }
 
 // ── Main page ─────────────────────────────────────────────────────────────
-type DeployTab = 'workers' | 'panels' | 'scanner'
+type DeployTab = 'workers' | 'scanner'
 
-/** Tabs shown above the page (the dedicated panel sits next to the workers). */
+/** Tabs shown above the page (workers and the edge IP scanner). */
 const DEPLOY_TABS: Array<{ key: DeployTab; label: string }> = [
   { key: 'workers', label: 'ورکرها' },
-  { key: 'panels', label: 'پنل اختصاصی' },
   { key: 'scanner', label: 'اسکنر IP' },
 ]
 
 export default function Deployments() {
-  // `?tab=panels` deep-links the dedicated panel (dashboard cards link there).
   const [searchParams, setSearchParams] = useSearchParams()
   const requested = searchParams.get('tab')
-  const tab: DeployTab = requested === 'panels' || requested === 'scanner' ? requested : 'workers'
+  const tab: DeployTab = requested === 'scanner' ? requested : 'workers'
   const selectTab = (next: DeployTab) => {
     const params = new URLSearchParams(searchParams)
     if (next === 'workers') params.delete('tab')
@@ -206,9 +203,9 @@ export default function Deployments() {
     <div className="space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white">ورکرها و پنل</h1>
+          <h1 className="text-2xl font-bold text-white">ورکرها</h1>
           <p className="text-slate-400 text-sm mt-1">
-            مدیریت کامل ورکرهای کلودفلر، پنل اختصاصی روی Railway/Render، تنظیمات زنده و اسکنر IP
+            مدیریت کامل ورکرهای Mili روی کلودفلر، تنظیمات زنده و اسکنر IP
           </p>
         </div>
         <Link to="/deploy" className="btn-primary flex items-center gap-2">
@@ -220,13 +217,13 @@ export default function Deployments() {
         {DEPLOY_TABS.map((t) => (
           <button key={t.key} onClick={() => selectTab(t.key)}
             className={`px-4 py-2 rounded-lg text-sm font-medium transition-all flex items-center gap-2 ${tab === t.key ? 'bg-brand-500/20 text-brand-300' : 'text-slate-400 hover:text-white'}`}>
-            {t.key === 'workers' ? <Server className="w-4 h-4" /> : t.key === 'panels' ? <Cloud className="w-4 h-4" /> : <Radar className="w-4 h-4" />}
+            {t.key === 'workers' ? <Server className="w-4 h-4" /> : <Radar className="w-4 h-4" />}
             {t.label}
           </button>
         ))}
       </div>
 
-      {tab === 'workers' ? <WorkersTab /> : tab === 'panels' ? <PanelDeploys variant="full" /> : <IpScanner />}
+      {tab === 'workers' ? <WorkersTab /> : <IpScanner />}
     </div>
   )
 }

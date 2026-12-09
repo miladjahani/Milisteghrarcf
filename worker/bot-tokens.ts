@@ -1,7 +1,5 @@
 import type { Env } from './env'
 import { genId, nowIso } from './util'
-import { verifyRailwayToken } from './railway'
-import { verifyRenderToken } from './render'
 import { buildCfTokenUrl } from '../shared/cf-token'
 import {
   type BotConfigRow,
@@ -17,23 +15,26 @@ import {
 // ══════════════════════════════════════════════════════════════════════════════
 //  Token management inside the bot.
 //
+//  One credential is enough: a Cloudflare API token. The bot never asks for a
+//  credential the app has no use for.
+//
 //  Model: one public deployer bot, one isolated space per Telegram user. Every
-//  read/write targets `cf_tokens`, `railway_tokens` and `render_tokens` rows whose
-//  `user_id` is the calling user's own space (bot_tenants.user_id) — there is no
-//  shared or admin token, and no way for one Telegram user to see another's
-//  credentials. The panel owner's own tokens are never used on anyone's behalf.
+//  read/write targets `cf_tokens` rows whose `user_id` is the calling user's own
+//  space (bot_tenants.user_id) — there is no shared or admin token, and no way
+//  for one Telegram user to see another's credential. The panel owner's own
+//  tokens are never used on anyone's behalf.
 //
 //  Tokens can be added, paused and deleted without leaving Telegram; each pasted
-//  secret is verified against the provider before it is stored, and the chat
+//  secret is verified against Cloudflare before it is stored, and the chat
 //  message that carried it is deleted afterwards.
 // ══════════════════════════════════════════════════════════════════════════════
 
-export type TokenKind = 'cf' | 'railway' | 'render'
+export type TokenKind = 'cf'
 
 export interface KindSpec {
   id: TokenKind
   label: string
-  table: 'cf_tokens' | 'railway_tokens' | 'render_tokens'
+  table: 'cf_tokens'
   /** Where the user creates the credential. */
   url: string
   hint: string
@@ -44,27 +45,10 @@ const KINDS: Record<TokenKind, KindSpec> = {
     id: 'cf',
     label: 'Cloudflare',
     table: 'cf_tokens',
-    // Pre-filled template: Workers + KV (Read **and** Edit), R2, D1, Pages,
-    // Zone/Zone Settings, DNS, SSL, Cache and API-token management. The stock
-    // "Edit Cloudflare Workers" template is not enough on its own — a token
-    // built from it misses KV read, and every worker-config screen then fails
-    // with "KV read failed 401".
+    // Pre-filled template: Workers Scripts, D1, Pages and the two read-only
+    // account permissions — exactly what Mili needs, nothing else.
     url: buildCfTokenUrl(),
-    hint: 'این لینک صفحهٔ ساخت توکن را با تمام دسترسی‌های لازم از قبل پر می‌کند — فقط «Continue to summary» و «Create Token» را بزنید',
-  },
-  railway: {
-    id: 'railway',
-    label: 'Railway',
-    table: 'railway_tokens',
-    url: 'https://railway.com/account/tokens',
-    hint: 'Railway → Account Settings → Tokens → Create Token (نوع Account)',
-  },
-  render: {
-    id: 'render',
-    label: 'Render',
-    table: 'render_tokens',
-    url: 'https://dashboard.render.com/u/settings#api-keys',
-    hint: 'Render → Account Settings → API Keys → Create API Key',
+    hint: 'این لینک صفحهٔ ساخت توکن را با دسترسی‌های لازم از قبل پر می‌کند — فقط «Continue to summary» و «Create Token» را بزنید',
   },
 }
 
@@ -81,60 +65,46 @@ interface TokenRow {
   name: string
   status: string
   last_used_at?: string | null
-  account_name?: string | null
 }
 
 /** Every token row of this panel user — never another account's. */
-async function rowsFor(env: Env, spec: KindSpec, userId: string): Promise<TokenRow[]> {
-  const cols = spec.id === 'cf' ? 'id, name, status, last_used_at' : 'id, name, status, account_name, last_used_at'
-  const r = await env.DB.prepare(`SELECT ${cols} FROM ${spec.table} WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`)
+async function rowsFor(env: Env, userId: string): Promise<TokenRow[]> {
+  const r = await env.DB.prepare(
+    'SELECT id, name, status, last_used_at FROM cf_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+  )
     .bind(userId)
     .all<TokenRow>()
   return r.results
 }
 
-function tokenLine(spec: KindSpec, t: TokenRow): string {
+function tokenLine(t: TokenRow): string {
   const state = t.status === 'active' ? '✅' : '⛔'
-  const account = t.account_name ? ` · ${t.account_name}` : ''
   const used = t.last_used_at ? ` · آخرین استفاده ${faDate(t.last_used_at)}` : ' · استفاده‌نشده'
-  return `${state} <code>${t.name}</code>${account}${used}`
+  return `${state} <code>${t.name}</code>${used}`
 }
 
 // ── Screens ──────────────────────────────────────────────────────────────────
 
 export async function tokensScreen(ctx: ScreenCtx, notice?: string): Promise<Screen> {
-  const [cf, railway, render] = await Promise.all([
-    rowsFor(ctx.env, KINDS.cf, ctx.cfg.user_id),
-    rowsFor(ctx.env, KINDS.railway, ctx.cfg.user_id),
-    rowsFor(ctx.env, KINDS.render, ctx.cfg.user_id),
-  ])
+  const rows = await rowsFor(ctx.env, ctx.cfg.user_id)
 
   let text = notice ? `${notice}\n\n———————————\n\n` : ''
   text +=
     '🔑 <b>توکن‌های من</b>\n\n' +
-    'این توکن‌ها فقط روی همین حساب ثبت‌اند؛ ربات‌ها و حساب‌های دیگر به آن‌ها دسترسی ندارند و استقرارها همیشه با توکن خودتان انجام می‌شود.\n\n'
-
+    'این توکن‌ها فقط روی همین حساب ثبت‌اند؛ ربات‌ها و حساب‌های دیگر به آن‌ها دسترسی ندارند و استقرارها همیشه با توکن خودتان انجام می‌شود.\n\n' +
+    '<b>Cloudflare</b>\n'
+  if (!rows.length) text += '— توکنی ثبت نشده\n'
   const keyboard: TgButton[][] = []
-  for (const spec of [KINDS.cf, KINDS.railway, KINDS.render]) {
-    const rows = spec.id === 'cf' ? cf : spec.id === 'railway' ? railway : render
-    text += `<b>${spec.label}</b>\n`
-    if (!rows.length) text += '— توکنی ثبت نشده\n'
-    for (const t of rows) {
-      text += `${tokenLine(spec, t)}\n`
-      keyboard.push([
-        { text: t.status === 'active' ? `⛔ غیرفعال ${t.name}` : `✅ فعال ${t.name}`, callback_data: `tok:tgl:${spec.id}:${t.id}` },
-        { text: '🗑 حذف', callback_data: `tok:del:${spec.id}:${t.id}` },
-      ])
-    }
-    text += '\n'
+  for (const t of rows) {
+    text += `${tokenLine(t)}\n`
+    keyboard.push([
+      { text: t.status === 'active' ? `⛔ غیرفعال ${t.name}` : `✅ فعال ${t.name}`, callback_data: `tok:tgl:cf:${t.id}` },
+      { text: '🗑 حذف', callback_data: `tok:del:cf:${t.id}` },
+    ])
   }
-  text += '<i>افزودن توکن همین‌جا انجام می‌شود و توکن قبل از ذخیره اعتبارسنجی می‌گردد.</i>'
+  text += '\n<i>افزودن توکن همین‌جا انجام می‌شود و توکن قبل از ذخیره اعتبارسنجی می‌گردد.</i>'
 
-  keyboard.push([
-    { text: '➕ کلودفلر', callback_data: 'tok:add:cf' },
-    { text: '➕ Railway', callback_data: 'tok:add:railway' },
-    { text: '➕ Render', callback_data: 'tok:add:render' },
-  ])
+  keyboard.push([{ text: '➕ کلودفلر', callback_data: 'tok:add:cf' }])
   keyboard.push([{ text: '🚀 استقرار جدید', callback_data: 'dpl:start' }, home])
   if (ctx.origin) keyboard.push([{ text: '🌐 مدیریت در پنل وب', url: `${ctx.origin}/#/tokens` }])
 
@@ -163,7 +133,7 @@ export function tokenDeleteScreen(spec: KindSpec, t: TokenRow): Screen {
     text: `🗑 <b>حذف توکن ${spec.label}</b>\n\n<code>${t.name}</code>\n\nبا حذف توکن، استقرارهای بعدی با آن انجام نمی‌شود. مطمئن هستید؟`,
     keyboard: {
       inline_keyboard: [
-        [{ text: '✅ بله، حذف کن', callback_data: `tok:rm:${spec.id}:${t.id}` }],
+        [{ text: '✅ بله، حذف کن', callback_data: `tok:rm:cf:${t.id}` }],
         [{ text: '❌ انصراف', callback_data: 'n:tokens' }],
       ],
     },
@@ -172,15 +142,14 @@ export function tokenDeleteScreen(spec: KindSpec, t: TokenRow): Screen {
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
-export async function findToken(env: Env, spec: KindSpec, userId: string, id: string): Promise<TokenRow | null> {
-  const cols = spec.id === 'cf' ? 'id, name, status, last_used_at' : 'id, name, status, account_name, last_used_at'
-  return env.DB.prepare(`SELECT ${cols} FROM ${spec.table} WHERE id = ? AND user_id = ?`)
+export async function findToken(env: Env, _spec: KindSpec, userId: string, id: string): Promise<TokenRow | null> {
+  return env.DB.prepare('SELECT id, name, status, last_used_at FROM cf_tokens WHERE id = ? AND user_id = ?')
     .bind(id, userId)
     .first<TokenRow>()
 }
 
-export async function deleteTokenRow(ctx: ScreenCtx, spec: KindSpec, id: string): Promise<Screen> {
-  const row = await ctx.env.DB.prepare(`DELETE FROM ${spec.table} WHERE id = ? AND user_id = ? RETURNING name`)
+export async function deleteTokenRow(ctx: ScreenCtx, _spec: KindSpec, id: string): Promise<Screen> {
+  const row = await ctx.env.DB.prepare('DELETE FROM cf_tokens WHERE id = ? AND user_id = ? RETURNING name')
     .bind(id, ctx.cfg.user_id)
     .first<{ name: string }>()
   if (!row) return tokensScreen(ctx, '❌ توکن پیدا نشد.')
@@ -194,7 +163,7 @@ export async function toggleTokenRow(ctx: ScreenCtx, spec: KindSpec, id: string)
   const t = await findToken(ctx.env, spec, ctx.cfg.user_id, id)
   if (!t) return tokensScreen(ctx, '❌ توکن پیدا نشد.')
   const next = t.status === 'active' ? 'inactive' : 'active'
-  await ctx.env.DB.prepare(`UPDATE ${spec.table} SET status = ? WHERE id = ? AND user_id = ?`).bind(next, id, ctx.cfg.user_id).run()
+  await ctx.env.DB.prepare('UPDATE cf_tokens SET status = ? WHERE id = ? AND user_id = ?').bind(next, id, ctx.cfg.user_id).run()
   return tokensScreen(ctx, next === 'active' ? `✅ توکن <code>${t.name}</code> فعال شد.` : `⛔ توکن <code>${t.name}</code> غیرفعال شد.`)
 }
 
@@ -219,10 +188,10 @@ async function verifyCfToken(token: string): Promise<{ name: string }> {
     }
     return { name }
   }
-  // Account-scoped API tokens (what Cloudflare's "Edit Cloudflare Workers"
-  // template issues) are rejected by `/user/tokens/verify` with "Invalid API
-  // Token" even though they work for every account API the panel uses. Accept
-  // such a token when it can actually list an account, and name it after it.
+  // Account-scoped API tokens (what Cloudflare's template URLs issue) are
+  // rejected by `/user/tokens/verify` with "Invalid API Token" even though they
+  // work for every account API the app uses. Accept such a token when it can
+  // actually list an account, and name it after it.
   const accResp = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=1', { headers }).catch(() => null)
   const accData = (accResp ? await accResp.json().catch(() => null) : null) as
     | { success?: boolean; result?: Array<{ name?: string }> }
@@ -230,22 +199,6 @@ async function verifyCfToken(token: string): Promise<{ name: string }> {
   if (accData?.success && (accData.result?.length ?? 0) > 0) return { name: accData.result?.[0]?.name ?? '' }
   const err = data?.errors?.[0]?.message
   throw new Error(err ? `کلودفلر توکن را رد کرد: ${err}` : 'این توکن معتبر نیست (کلودفلر آن را نشناخت)')
-}
-
-async function verifyByKind(kind: TokenKind, token: string): Promise<string> {
-  if (kind === 'cf') return (await verifyCfToken(token)).name
-  if (kind === 'railway') {
-    const me = await verifyRailwayToken(token)
-    return me.email || me.name
-  }
-  const owner = await verifyRenderToken(token)
-  return owner.name || owner.email
-}
-
-function insertSql(spec: KindSpec): string {
-  return spec.id === 'cf'
-    ? "INSERT INTO cf_tokens (id, user_id, name, token, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)"
-    : `INSERT INTO ${spec.table} (id, user_id, name, token, status, account_name, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)`
 }
 
 // ── Pasted token handling ────────────────────────────────────────────────────
@@ -306,17 +259,19 @@ export async function handleTokenPaste(input: TokenPasteInput): Promise<TokenPas
 
   let remoteName = ''
   try {
-    remoteName = await verifyByKind(spec.id, token)
+    remoteName = (await verifyCfToken(token)).name
   } catch (err) {
     return { screen: failScreen(err, spec), resumeWizard: false }
   }
 
   const name = label || remoteName || `توکن ${spec.label}`
-  await input.env.DB.prepare(insertSql(spec))
-    .bind(genId(), input.cfg.user_id, name, token, ...(spec.id === 'cf' ? [nowIso()] : [remoteName || null, nowIso()]))
+  await input.env.DB.prepare(
+    "INSERT INTO cf_tokens (id, user_id, name, token, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+  )
+    .bind(genId(), input.cfg.user_id, name, token, nowIso())
     .run()
   await input.env.DB.prepare('INSERT INTO activity_logs (id, user_id, action, entity_type, entity_name, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(genId(), input.cfg.user_id, spec.id === 'cf' ? 'token_created' : `${spec.id}_token_created`, 'token', name, nowIso())
+    .bind(genId(), input.cfg.user_id, 'token_created', 'token', name, nowIso())
     .run()
 
   // Wipe the message that carried the secret; best effort (ignore permission errors).

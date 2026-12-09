@@ -12,6 +12,7 @@ export {
   decodeEdgetunnelPolymorphic,
 }
 import { nowIso, genId, edgetunnelSubToken, safeJsonParse } from './util'
+import { MILI_SOURCE_ID } from '../shared/worker-sources'
 import { notifyDeployment } from './telegram'
 import { notifyDeploymentProgress } from './telegram-core'
 import {
@@ -292,13 +293,13 @@ const WORKER_SOURCES: Record<string, WorkerSourceConfig> = {
     // becomes the panel address instead of a shared /admin or /login route.
     uuidEnvName: 'UUID',
     kind: WORKER_SOURCE_KIND.milios,
-    // The panel's brand constant. It is present in every miliconfig build — so
-    // an update and a rollback to an older commit of this source both pass —
-    // and in none of the other sources here (edgetunnel, zeus, nova, NEXUS),
-    // so a foreign file can never be deployed or updated into this worker.
-    // `StudioDocs` is the cleaned homepage build; older bundles still carry
-    // `MILICONFIG`, so either marker is accepted.
-    expectMarker: 'StudioDocs|MILICONFIG',
+    // Identity marker. `StudioDocs` / `MILICONFIG` are the brand strings of the
+    // published builds, but the obfuscated current release no longer keeps
+    // either as plaintext — only the structural `admin_path` config key stays
+    // readable in every build. All three are accepted so a deploy, an update and
+    // a rollback of any Mili release pass, while a foreign file (edgetunnel,
+    // zeus, nova, NEXUS) still cannot reach this worker.
+    expectMarker: 'StudioDocs|MILICONFIG|admin_path',
     // Without a database the panel degrades to memory and loses every user on
     // a restart, so a deployment always gets its own D1 database.
     provisionD1: true,
@@ -907,6 +908,16 @@ export async function startDeployment(
   ctx: ExecutionContext,
   input: StartDeploymentInput,
 ): Promise<StartDeploymentResult> {
+  // One deployable source: Mili. Anything else — an old source id or a pasted
+  // GitHub URL — is refused before a row, a token or a quota lookup is touched,
+  // instead of being silently read as another source.
+  if ((input.workerSource ?? MILI_SOURCE_ID) !== MILI_SOURCE_ID) {
+    return { ok: false, error: 'این نسخه فقط مخزن Mili (miladjahani/Milizeroooo) را مستقر می‌کند' }
+  }
+  if ((input.sourceUrl ?? '').trim()) {
+    return { ok: false, error: 'استقرار از مخزن دلخواه حذف شده است — فقط Mili مستقر می‌شود' }
+  }
+
   let name = (input.name ?? '').trim().toLowerCase()
   const blacklistedNameRe = /edge-relay|edge-gw|relay|proxy|tunnel|vpn|warp|socks|vless|vmess|trojan|shadowsocks|wireguard|hysteria|tuic|edgetunnel|cfnew|bpb|xray|v2ray|clash|singbox|cmliu|byjoey|epeius/gi
   if (blacklistedNameRe.test(name)) {
@@ -943,17 +954,9 @@ export async function startDeployment(
     .first<{ c: number }>()
   if ((count?.c ?? 0) >= quota) return { ok: false, error: `به سقف تعداد ورکرهای خود (${quota}) رسیده‌اید` }
 
-  // The pasted GitHub URL (and the storage choice made next to it) has to
-  // survive on the record: the update/recover path re-reads the file from the
-  // same repository instead of from a source id it would not find.
-  const sourceUrl = (input.sourceUrl ?? '').trim()
-  const workerSource = sourceUrl ? 'github' : input.workerSource ?? 'edgetunnel'
+  // The guard at the top of this function already proved it is Mili.
+  const workerSource = MILI_SOURCE_ID
   const initialConfig: Record<string, unknown> = {}
-  // `repo_url` (the URL the user pasted) is what the update path re-resolves;
-  // `source_url` belongs to the fetched-file fingerprint written on every
-  // deploy/update, so the two must not share a key.
-  if (sourceUrl) initialConfig.repo_url = sourceUrl
-  if (input.bindings) initialConfig.requested_bindings = { kv: !!input.bindings.kv, d1: !!input.bindings.d1 }
   if (input.notifyChat) initialConfig.notify_chat = input.notifyChat
   if (input.notifyBotToken) initialConfig.notify_bot_token = input.notifyBotToken
   if (input.notifyMessageId) initialConfig.notify_message_id = input.notifyMessageId
@@ -980,8 +983,6 @@ export async function startDeployment(
     uuid,
     method: input.method === 'pages' ? 'pages' : 'workers',
     worker_source: workerSource,
-    source_url: sourceUrl || undefined,
-    extra_bindings: input.bindings,
     proxyip: input.proxyip || undefined,
     admin_password: input.adminPassword || undefined,
     custom_path: input.customPath || undefined,

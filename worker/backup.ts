@@ -278,8 +278,8 @@ export async function importBackup(env: Env, userId: string, request: Request): 
 
 /**
  * Full platform-wide backup for the Administrator (/api/admin/backup).
- * Exports all users, tokens, deployments, worker_members, sub_groups,
- * injector_jobs, bot_config, bot_users, bot_tenants, and panel_settings.
+ * Exports all users, Cloudflare tokens, deployments, worker_members, sub_groups,
+ * injector_jobs, bot_config, bot_users and bot_tenants.
  */
 export async function exportAdminBackup(env: Env): Promise<Response> {
   const [
@@ -293,9 +293,6 @@ export async function exportAdminBackup(env: Env): Promise<Response> {
     botConfig,
     botUsers,
     botTenants,
-    railwayTokens,
-    renderTokens,
-    panelDeploys,
   ] = await Promise.all([
     env.DB.prepare(`SELECT * FROM users ORDER BY created_at`).all().catch(() => ({ results: [] })),
     env.DB.prepare(`SELECT * FROM cf_tokens ORDER BY created_at`).all().catch(() => ({ results: [] })),
@@ -307,9 +304,6 @@ export async function exportAdminBackup(env: Env): Promise<Response> {
     env.DB.prepare(`SELECT * FROM bot_config ORDER BY created_at`).all().catch(() => ({ results: [] })),
     env.DB.prepare(`SELECT * FROM bot_users ORDER BY created_at`).all().catch(() => ({ results: [] })),
     env.DB.prepare(`SELECT * FROM bot_tenants ORDER BY created_at`).all().catch(() => ({ results: [] })),
-    env.DB.prepare(`SELECT * FROM railway_tokens ORDER BY created_at`).all().catch(() => ({ results: [] })),
-    env.DB.prepare(`SELECT * FROM render_tokens ORDER BY created_at`).all().catch(() => ({ results: [] })),
-    env.DB.prepare(`SELECT * FROM panel_deploys ORDER BY created_at`).all().catch(() => ({ results: [] })),
   ])
 
   const payload = {
@@ -328,9 +322,6 @@ export async function exportAdminBackup(env: Env): Promise<Response> {
       bot_config: botConfig.results ?? [],
       bot_users: botUsers.results ?? [],
       bot_tenants: botTenants.results ?? [],
-      railway_tokens: railwayTokens.results ?? [],
-      render_tokens: renderTokens.results ?? [],
-      panel_deploys: panelDeploys.results ?? [],
     },
   }
 
@@ -366,9 +357,6 @@ export async function importAdminBackup(env: Env, request: Request): Promise<Res
     'bot_config',
     'bot_users',
     'bot_tenants',
-    'railway_tokens',
-    'render_tokens',
-    'panel_deploys',
   ]
 
   for (const table of allowedTables) {

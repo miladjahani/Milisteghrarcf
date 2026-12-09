@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import PanelDeploys from '../components/PanelDeploys'
 import { api, downloadApi } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import {
@@ -246,9 +245,6 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
-
-      {/* The panel this installation is built around — always the first block. */}
-      <PanelDeploys variant="card" />
 
       {/* «به‌روزرسانی میلی» — the mini app's one-tap updater for the user's own
           panels. Code only: users, tokens and settings stay in D1/KV. */}

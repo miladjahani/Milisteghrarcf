@@ -45,8 +45,6 @@ export { notifyDeployment, notifyOptimizer, notifyQuotaLevel }
 /** Deep-link payloads: /start workers, /start deploy, … */
 const DEEP_LINKS: Record<string, string> = {
   workers: 'l:workers:0',
-  panels: 'l:panels:0',
-  servers: 'l:servers:0',
   tokens: 'n:tokens',
   deploy: 'dpl:start',
   profile: 'n:profile',
@@ -55,7 +53,7 @@ const DEEP_LINKS: Record<string, string> = {
 }
 
 /** Screens that come back with the persistent tab keyboard attached. */
-const MAIN_SCREENS = new Set(['l:workers:0', 'l:panels:0', 'l:servers:0', 'n:tokens', 'n:profile'])
+const MAIN_SCREENS = new Set(['l:workers:0', 'n:tokens', 'n:profile'])
 
 /**
  * Telegram accepts a single `reply_markup` per message, so the persistent tab

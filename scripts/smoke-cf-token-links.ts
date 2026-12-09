@@ -3,10 +3,9 @@
  *
  * Locks in the two things that were broken and are easy to break again:
  *   1. The token link must carry the permission keys Cloudflare actually
- *      documents (invalid keys are dropped by the dashboard, which is how a
- *      user ended up with a token that could not read Workers KV), must ask for
- *      read *and* edit on the resources the panel reads before writing, and must
- *      include API-token management.
+ *      documents, must ask for read *and* edit on the resources the app reads
+ *      before writing, and must stay limited to what Mili needs — no KV, R2,
+ *      zone, DNS, SSL, cache or token-management permissions.
  *   2. Every `target=` a client button can produce must be one the worker source
  *      itself matches — the CFnew values were read out of
  *      public/repo/worker-source.js, so a typo like `v2rayng` (the worker
@@ -67,21 +66,28 @@ const typeOf = (key: string) => CF_TOKEN_PERMISSIONS.filter((p) => p.key === key
 const hasTypes = (key: string, expected: string[]) =>
   expected.every((t) => typeOf(key).includes(t as never))
 
-// The panel lists KV namespaces, reads back Pages projects and D1 databases and
-// GETs zone settings before writing them — all of those need the read group too.
-check('workers_kv_storage requests read + edit', hasTypes('workers_kv_storage', ['read', 'edit']),
-  typeOf('workers_kv_storage').join('+'))
+// Mili uploads a script, creates/lists D1 and Pages projects and reads the
+// account + its analytics. Each written resource needs the read group too.
 check('workers_scripts requests read + edit', hasTypes('workers_scripts', ['read', 'edit']),
   typeOf('workers_scripts').join('+'))
-check('workers_r2 requests read + edit', hasTypes('workers_r2', ['read', 'edit']),
-  typeOf('workers_r2').join('+'))
 check('d1 requests read + edit', hasTypes('d1', ['read', 'edit']), typeOf('d1').join('+'))
 check('page requests read + edit', hasTypes('page', ['read', 'edit']), typeOf('page').join('+'))
-check('zone_settings requests read + edit', hasTypes('zone_settings', ['read', 'edit']),
-  typeOf('zone_settings').join('+'))
-check('cache uses the purge type', typeOf('cache').join('+') === 'purge', typeOf('cache').join('+'))
-check('token management permission is requested', typeOf('account_api_tokens').includes('read'),
-  typeOf('account_api_tokens').join('+'))
+check('account_settings requests read', hasTypes('account_settings', ['read']),
+  typeOf('account_settings').join('+'))
+check('account_analytics requests read', hasTypes('account_analytics', ['read']),
+  typeOf('account_analytics').join('+'))
+
+// Anything wider than the list above is a permission this app never uses, and it
+// grows the user's blast radius for nothing.
+const FORBIDDEN_KEYS = [
+  'workers_kv_storage', 'workers_r2', 'workers_routes', 'zone', 'zone_settings',
+  'dns', 'ssl_and_certificates', 'cache', 'account_api_tokens', 'access', 'teams',
+]
+const wideKeys = CF_TOKEN_PERMISSIONS.filter((p) => FORBIDDEN_KEYS.includes(p.key))
+check('no permission outside the Mili set is requested', wideKeys.length === 0,
+  wideKeys.map((p) => `${p.key}:${p.type}`).join(', '))
+check('the template stays small (5 permission groups)', cfPermissionKeyCount() === 5,
+  String(cfPermissionKeyCount()))
 
 const url = buildCfTokenUrl()
 check('token url points at the user token page', url.startsWith('https://dash.cloudflare.com/profile/api-tokens?'))
