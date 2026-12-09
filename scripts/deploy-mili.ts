@@ -249,7 +249,8 @@ async function waitLive(baseUrl: string, path: string, label: string): Promise<b
       const is1101 = body.includes('error code: 1101') || body.includes('Worker threw exception')
       last = `HTTP ${resp.status}${is1101 ? ' (1101)' : ''}`
       if (is1101) console.log(`  ${label}: 1101 — the script did not run. If a minimal Worker also returns 1101 on this account, it is an account-level Workers fault, not this source.`)
-      if (!is1101 && resp.status > 0 && resp.status < 500) {
+      // A 404 is not "live": it usually means the route table never loaded.
+      if (!is1101 && resp.status >= 200 && resp.status < 400) {
         console.log(`✓ ${label} answers — ${last}`)
         return true
       }
