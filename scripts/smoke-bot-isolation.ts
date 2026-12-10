@@ -38,18 +38,20 @@ globalThis.fetch = (async (url: any, init: any) => {
     if (u.includes('/verify')) return json({ success: true, result: { id: 'cf-id-1', status: 'active' } })
     if (u.includes('/user/tokens/')) return json({ success: true, result: { name: 'Cloudflare Token A' } })
   }
+  if (u.includes('backboard.railway.com')) return json({ data: { me: { name: 'Milad', email: 'milad@example.com' } } })
+  if (u.includes('api.render.com')) return json([{ owner: { id: 'own-1', name: 'Render Acc', email: 'r@example.com' } }])
   return json({ ok: true })
 }) as typeof fetch
 
 // ── minimal fake D1 ──────────────────────────────────────────────────────────
 const db: Record<string, Row[]> = {
-  users: [], cf_tokens: [], bot_config: [], bot_tenants: [],
+  users: [], cf_tokens: [], railway_tokens: [], render_tokens: [], bot_config: [], bot_tenants: [],
   bot_users: [], bot_sessions: [], activity_logs: [], deployments: [],
-  optimizer_jobs: [], worker_members: [],
+  railway_deploys: [], render_deploys: [], optimizer_jobs: [], worker_members: [],
 }
 
 const tableOf = (sql: string) => (/(?:FROM|INTO|UPDATE)\s+([a-z_]+)/i.exec(sql)?.[1] ?? '').toLowerCase()
-const TOKEN_TABLES = /^(cf_tokens)$/
+const TOKEN_TABLES = /^(cf_tokens|railway_tokens|render_tokens)$/
 
 function whereConds(sql: string, binds: unknown[], from: number) {
   const raw = /WHERE([\s\S]*?)(ORDER BY|LIMIT|RETURNING|$)/i.exec(sql)?.[1]?.trim()
@@ -307,10 +309,7 @@ async function main() {
   console.log('\n۵) افزودن توکن‌ها از داخل ربات')
   const tokensScreenBody = await say(env, MENU.tokens, 'sec-1', USER_A)
   const tokenButtons = buttonsOf(tokensScreenBody).map((b) => String(b.callback_data ?? ''))
-  check(
-    'دکمهٔ افزودن توکن Cloudflare موجود است و دکمه‌ای برای Railway/Render نمانده',
-    tokenButtons.includes('tok:add:cf') && !tokenButtons.some((d) => d.includes('railway') || d.includes('render')),
-  )
+  check('دکمه‌های افزودن توکن CF/Railway/Render موجودند', ['tok:add:cf', 'tok:add:railway', 'tok:add:render'].every((d) => tokenButtons.includes(d)))
 
   await press(env, 'tok:add:cf', 'sec-1', USER_A)
   const session = db.bot_sessions.find((s) => s.id === `${tenantA!.user_id}:${USER_A}`)
@@ -324,6 +323,17 @@ async function main() {
   check('پیام حاوی توکن پاک شد', calls.some((c) => c.method === 'deleteMessage'))
   check('تأیید ذخیره نمایش داده شد', String(saved.text ?? '').includes('ذخیره شد'))
   check('حالت گفت‌وگو پاک شد', !db.bot_sessions.find((s) => s.id === `${tenantA!.user_id}:${USER_A}` && s.state === 'await_token'))
+
+  await press(env, 'tok:add:railway', 'sec-1', USER_A)
+  await say(env, `rail-1 | ${'R'.repeat(40)}`, 'sec-1', USER_A)
+  const railRow = db.railway_tokens.find((r) => r.user_id === tenantA!.user_id)
+  check('توکن Railway ذخیره شد', !!railRow, JSON.stringify(db.railway_tokens))
+  check('نام حساب از Railway خوانده شد', railRow?.account_name === 'milad@example.com', String(railRow?.account_name))
+
+  await press(env, 'tok:add:render', 'sec-1', USER_A)
+  await say(env, 'N'.repeat(40), 'sec-1', USER_A)
+  const renderRow = db.render_tokens.find((r) => r.user_id === tenantA!.user_id)
+  check('توکن Render بدون نام هم ذخیره می‌شود', !!renderRow, JSON.stringify(db.render_tokens))
 
   console.log('\n۶) غیرفعال‌سازی و حذف توکن')
   const toggled = await press(env, 'tok:tgl:cf:tok-a', 'sec-1', USER_A)

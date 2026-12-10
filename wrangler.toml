@@ -8,23 +8,14 @@ compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 # layer — no worker invocation, no cold start, much faster loads.
 # The panel's D1 database is resolved per-deploy by scripts/deploy.sh — see the
 # "D1 binding" note further down; do not hardcode a database_id in this file.
-# Non-secret configuration is NOT declared here. A host that deploys this
-# project (Freebuff Sites, the Cloudflare dashboard, …) owns the variables and
-# refuses to publish a Worker whose Wrangler config sets its own `[vars]`.
-# Set these two values in the host instead (Freebuff Sites: Manage site →
-# Variables; Cloudflare: Settings → Variables and Secrets):
-#
-#   OWNER_EMAIL  the panel owner by email — only it sees the Telegram
-#                deployer bot section (nav item, routes and /api/bot-*).
-#                When it is unset, the first account that signs up owns the
-#                panel.
-#   PANEL_URL    optional public URL of the panel UI when it is served from a
-#                domain other than this Worker. The bot's "باز کردن پنل" menu
-#                button and links inside bot screens use it. Empty = this
-#                Worker's origin.
-#
-# Local development keeps both values in wrangler.dev.toml, which is never
-# published.
+# Non-secret configuration. The account named here is the panel owner: only it
+# sees the Telegram deployer bot section (nav item, routes and /api/bot-*).
+[vars]
+OWNER_EMAIL = "milad201400@gmail.com"
+# Optional: public URL of the panel UI when it is served from a domain other
+# than this Worker (a static host, GitHub Pages, …). The bot's "باز کردن پنل"
+# menu button and links inside bot screens use it. Empty = this Worker's origin.
+PANEL_URL = ""
 
 # ── D1 binding ───────────────────────────────────────────────────────────────
 # The binding is NOT declared statically here on purpose. A hardcoded

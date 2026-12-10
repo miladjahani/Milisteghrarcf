@@ -1,10 +1,11 @@
 /**
  * Unique, secret identity for every panel deployment.
  *
- * A deployment must never be a copy of another one. Each install gets its own
- * worker name, its own admin password and its own session key, all generated
- * here — nothing is derived from a published default (e.g. a documented factory
- * password) and nothing is reused from an earlier deployment. That keeps two properties at once:
+ * A deployment must never be a copy of another one. Each Railway/Render install
+ * gets its own project name, its own admin password and its own session key, all
+ * generated here — nothing is derived from the panel catalog's published
+ * defaults (e.g. a documented factory password) and nothing is reused from an
+ * earlier deployment. That keeps two properties at once:
  *
  *   • isolation — one compromised (or suspended) deployment can never expose or
  *     take down another, because no two deployments share a credential;
@@ -22,7 +23,7 @@ const DIGITS = '23456789'
 const NAME_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789'
 const HEX = '0123456789abcdef'
 
-/** Cloudflare's limit for a worker/script name. */
+/** Platform limit for a Railway/Render project or service name. */
 const MAX_NAME_LENGTH = 63
 
 function randomIndex(max: number): number {

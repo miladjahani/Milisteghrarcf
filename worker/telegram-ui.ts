@@ -1,8 +1,18 @@
 import type { Env } from './env'
 import { genId, nowIso, safeJsonParse } from './util'
-import { autoWorkerSources, MILI_SOURCE_ID } from '../shared/worker-sources'
+import { PANELS, panelsForTarget, panelOriginLabel, panelVerifiedLabel, RAILWAY_REGIONS, railwayRegionFromCode, railwayRegionLabel, resolvePanel, resolveRailwayRegion } from '../shared/panels'
+import { autoWorkerSources } from '../shared/worker-sources'
+import { parseGithubSourceUrl } from '../shared/github-source'
 import { startDeployment } from './deploy'
 import { runDeploymentUpdate } from './update'
+import {
+  startPanelDeploy,
+  updatePanelSettings,
+  watchPanelDeploy,
+  type PanelSettingsPatch,
+  type PanelWatchResult,
+  type StartPanelDeployResult,
+} from './panel-deploy'
 import {
   deleteTokenRow,
   findToken,
@@ -67,6 +77,8 @@ export function callbackBytes(data: string): number {
  */
 export const MENU = {
   workers: '📋 ورکرها',
+  panels: '🧩 پنل‌ها',
+  servers: '🖥 سرورها',
   tokens: '🔑 توکن‌ها',
   profile: '👤 پروفایل من',
   help: '📖 راهنما',
@@ -76,6 +88,7 @@ export function replyKeyboard(): Record<string, unknown> {
   return {
     keyboard: [
       [MENU.workers, MENU.tokens],
+      [MENU.panels, MENU.servers],
       [MENU.profile, MENU.help],
     ],
     resize_keyboard: true,
@@ -138,6 +151,10 @@ export function menuScreen(ctx: ScreenCtx): Screen {
       { text: '🔑 توکن‌های من', callback_data: 'n:tokens', style: 'primary' },
     ],
     [
+      { text: '🧩 پنل‌های آماده', callback_data: 'l:panels:0', style: 'primary' },
+      { text: '🖥 سرورها', callback_data: 'l:servers:0', style: 'primary' },
+    ],
+    [
       { text: '👤 پروفایل من', callback_data: 'n:profile', style: 'primary' },
       { text: '♻️ بازیابی ۱۱۰۱', callback_data: 'n:recover', style: 'primary' },
     ],
@@ -151,7 +168,7 @@ export function menuScreen(ctx: ScreenCtx): Screen {
       `${welcome}\n\n` +
       '<b>منوی اصلی</b>\n' +
       '┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n' +
-      'این ربات فقط برای <b>استقرار ورکر Mili</b> است — با توکن کلودفلر خودتان.\n' +
+      'این ربات فقط برای <b>استقرار</b> است: ورکر کلودفلر یا پنل روی Railway/Render — با توکن خودتان.\n' +
       'هر صفحه در همین پیام به‌روز می‌شود.',
     keyboard: { inline_keyboard: rows },
   }
@@ -164,10 +181,12 @@ export function menuScreen(ctx: ScreenCtx): Screen {
  */
 export async function profileScreen(ctx: ScreenCtx): Promise<Screen> {
   const { env } = ctx
-  const [tokens, deployed, failed, me, latest] = await Promise.all([
+  const [tokens, deployed, failed, rails, renders, me, latest] = await Promise.all([
     env.DB.prepare('SELECT COUNT(*) AS c FROM cf_tokens WHERE user_id = ?').bind(ctx.userId).first<{ c: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS c FROM deployments WHERE user_id = ? AND status = 'deployed'").bind(ctx.userId).first<{ c: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS c FROM deployments WHERE user_id = ? AND status = 'failed'").bind(ctx.userId).first<{ c: number }>(),
+    env.DB.prepare('SELECT COUNT(*) AS c FROM railway_deploys WHERE user_id = ?').bind(ctx.userId).first<{ c: number }>(),
+    env.DB.prepare('SELECT COUNT(*) AS c FROM render_deploys WHERE user_id = ?').bind(ctx.userId).first<{ c: number }>(),
     env.DB.prepare('SELECT access_token, created_at FROM bot_tenants WHERE telegram_id = ?')
       .bind(ctx.telegramId).first<{ access_token: string; created_at: string }>(),
     env.DB.prepare('SELECT id, name, status, created_at FROM deployments WHERE user_id = ? ORDER BY created_at DESC LIMIT 3')
@@ -183,7 +202,8 @@ export async function profileScreen(ctx: ScreenCtx): Promise<Screen> {
     `🔗 لینک اختصاصی: <code>${link}</code>\n\n` +
     '<i>این لینک و توکن فقط مال شماست؛ با آن همیشه به فضای خودتان برمی‌گردید. توکن‌ها، ورکرها و استقرارهای هیچ کاربر دیگری برای شما نمایش داده نمی‌شود و شما هم به آن‌ها دسترسی ندارید.</i>\n\n' +
     `🔑 توکن‌های ثبت‌شده: <b>${tokens?.c ?? 0}</b>\n` +
-    `🚀 ورکرهای فعال: <b>${deployed?.c ?? 0}</b>${failed?.c ? ` · ناموفق: ${failed.c}` : ''}\n`
+    `🚀 ورکرهای فعال: <b>${deployed?.c ?? 0}</b>${failed?.c ? ` · ناموفق: ${failed.c}` : ''}\n` +
+    `🏗 پنل Railway: <b>${rails?.c ?? 0}</b> · ☁️ پنل Render: <b>${renders?.c ?? 0}</b>\n`
   if (latest.results.length) {
     text += '\n<b>آخرین استقرارها</b>\n'
     for (const d of latest.results) text += `${statusIcon(d.status)} <code>${d.name}</code> · ${faDate(d.created_at)}\n`
@@ -483,17 +503,202 @@ export async function configsScreen(ctx: ScreenCtx, page: number): Promise<Scree
   return { text, keyboard: { inline_keyboard: keyboard } }
 }
 
+export function panelsScreen(page: number): Screen {
+  const { slice, pages, page: current } = paginate(PANELS, page)
+  let text = '🧩 <b>کاتالوگ پنل‌ها</b>\n<i>همهٔ مخازن قبل از افزودن بررسی شده و فعال بودنشان تأیید شده است.</i>\n\n'
+  const keyboard: TgButton[][] = []
+  for (const p of slice) {
+    text += `${panelOriginLabel(p)} <b>${p.name}</b>\n${p.tagline}\n\n`
+    keyboard.push([{ text: `ℹ️ ${p.name}`, callback_data: `p:${p.id}` }])
+  }
+  const pager = pagerRow('panels', current, pages)
+  if (pager) keyboard.push(pager)
+  keyboard.push([{ text: '🖥 سرورهای من', callback_data: 'l:servers:0' }, homeButton()])
+  return { text, keyboard: { inline_keyboard: keyboard } }
+}
+
+export function panelScreen(id: string, origin: string): Screen {
+  const panel = PANELS.find((p) => p.id === id)
+  if (!panel) {
+    return { text: '❌ پنل پیدا نشد.', keyboard: { inline_keyboard: [[{ text: '🧩 کاتالوگ', callback_data: 'l:panels:0' }], [homeButton()]] } }
+  }
+  const p = resolvePanel(panel.id)
+  const targets = p.targets.map((t) => (t === 'railway' ? 'Railway' : t === 'render' ? 'Render' : 'VPS')).join(' · ')
+  let text =
+    `${panelOriginLabel(p)} <b>${p.name}</b>\n<i>${p.tagline}</i>\n\n` +
+    `🐳 اجرا: ${p.runtime === 'docker' ? 'Docker' : 'Python'}\n` +
+    `🔢 پورت: <code>${p.port}</code> · مسیر پنل: <code>${p.panelPath}</code>\n` +
+    `🎯 هدف‌ها: ${targets}\n` +
+    `📦 مخزن: <code>${p.repo}</code>\n`
+  if (p.dockerImage) text += `🏷 ایمیج: <code>${p.dockerImage}</code>\n`
+  if (p.lastCommit) text += `✅ آخرین کامیت مخزن: <code>${p.lastCommit}</code> · ${panelVerifiedLabel(p)}\n`
+  if (p.notes) text += `\n⚠️ ${p.notes}\n`
+
+  return {
+    text,
+    keyboard: {
+      inline_keyboard: [
+        [{ text: '↗ صفحهٔ GitHub', url: p.url }],
+        [{ text: '🚀 استقرار از پنل وب', url: `${origin}/#/deploy` }],
+        [backButton('l:panels:0', '🔙 کاتالوگ'), homeButton()],
+      ],
+    },
+  }
+}
+
+interface ServerItem {
+  label: string
+  panelName: string
+  meta: string
+  base: string | null
+  path: string
+  admin: string | null
+  /** Callback that opens this deployment's service-settings screen (Railway). */
+  settings?: string
+}
+
+export async function serversScreen(ctx: ScreenCtx, page: number): Promise<Screen> {
+  const [rails, renders] = await Promise.all([
+    ctx.env.DB.prepare(
+      `SELECT id, name, panel, region, domain, admin_username, created_at FROM railway_deploys
+       WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`,
+    ).bind(ctx.userId).all<{ id: string; name: string | null; panel: string | null; region: string; domain: string | null; admin_username: string | null; created_at: string }>(),
+    ctx.env.DB.prepare(
+      `SELECT id, name, panel, url, admin_username, created_at FROM render_deploys
+       WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`,
+    ).bind(ctx.userId).all<{ id: string; name: string | null; panel: string | null; url: string | null; admin_username: string | null; created_at: string }>(),
+  ])
+
+  const items: ServerItem[] = []
+  for (const r of rails.results) {
+    const panel = resolvePanel(r.panel)
+    items.push({
+      label: r.name ?? panel.name,
+      panelName: panel.name,
+      meta: `🏗 Railway · 📍 ${railwayRegionLabel(r.region)} · ${faDate(r.created_at)}`,
+      base: r.domain ? `https://${r.domain}` : null,
+      path: panel.panelPath,
+      admin: r.admin_username,
+      settings: `srvset:o:${r.id}`,
+    })
+  }
+  for (const r of renders.results) {
+    const panel = resolvePanel(r.panel)
+    items.push({
+      label: r.name ?? panel.name,
+      panelName: panel.name,
+      meta: `☁️ Render · 📅 ${faDate(r.created_at)}`,
+      base: r.url,
+      path: panel.panelPath,
+      admin: r.admin_username,
+    })
+  }
+
+  if (!items.length) {
+    return {
+      text: '🖥 <b>سرورها</b>\n\nهنوز پنلی روی Railway یا Render مستقر نشده است.\nهمین‌جا با «🚀 استقرار جدید → پنل Railway/Render» مستقر کنید یا از پنل وب استفاده کنید.',
+      keyboard: { inline_keyboard: [[{ text: '🚀 استقرار پنل', callback_data: 'dpl:start' }, { text: '🧩 پنل‌های آماده', callback_data: 'l:panels:0' }], [homeButton()]] },
+    }
+  }
+
+  const { slice, pages, page: current } = paginate(items, page)
+  let text = `🖥 <b>سرورهای مستقرشده</b> — ${items.length} مورد\n\n`
+  const keyboard: TgButton[][] = []
+  for (const s of slice) {
+    text += `<b>${s.label}</b> — ${s.panelName}\n${s.meta}\n`
+    if (s.admin) text += `👤 ادمین: <code>${s.admin}</code>\n`
+    if (s.base) {
+      text += `🔐 <code>${s.base}${s.path}</code>\n\n`
+      const row: TgButton[] = [{ text: `🔐 پنل ${s.panelName}`, url: `${s.base}${s.path}` }]
+      if (s.settings) row.push({ text: '⚙️ تنظیمات', callback_data: s.settings })
+      keyboard.push(row)
+    } else {
+      text += '⏳ دامنهٔ عمومی هنوز فعال نشده\n\n'
+      if (s.settings) keyboard.push([{ text: '⚙️ تنظیمات سرویس', callback_data: s.settings }])
+    }
+  }
+  const pager = pagerRow('servers', current, pages)
+  if (pager) keyboard.push(pager)
+  keyboard.push([homeButton()])
+  return { text, keyboard: { inline_keyboard: keyboard } }
+}
+
+/**
+ * Service settings for one Railway deployment — the same knobs the Railway
+ * dashboard exposes (region, Serverless, outbound IPv6, CDN caching).
+ *
+ * Every button applies its change immediately (see the `srvset` handler) and
+ * this screen re-renders from the record the engine just updated, so it can
+ * never show a setting the platform refused. `notice` carries the outcome of
+ * the change that was just made (including a non-fatal caveat).
+ */
+async function serverSettingsScreen(env: Env, userId: string, deployId: string, notice?: string): Promise<Screen> {
+  const row = await env.DB.prepare(
+    'SELECT id, name, panel, region, sleep_application, ipv6_egress, cdn_enabled FROM railway_deploys WHERE id = ? AND user_id = ?',
+  )
+    .bind(deployId, userId)
+    .first<{
+      id: string
+      name: string | null
+      panel: string | null
+      region: string | null
+      sleep_application: number | null
+      ipv6_egress: number | null
+      cdn_enabled: number | null
+    }>()
+  if (!row) {
+    return {
+      text: '❌ این سرور در فهرست شما نیست.',
+      keyboard: { inline_keyboard: [[{ text: '🖥 سرورها', callback_data: 'l:servers:0' }], [homeButton()]] },
+    }
+  }
+  const panel = resolvePanel(row.panel)
+  const state = (v: number | null) => (v ? '🟢 روشن' : '⚪️ خاموش')
+
+  const text =
+    '⚙️ <b>تنظیمات سرویس</b>\n\n' +
+    (notice ? `${notice}\n\n` : '') +
+    `🧩 ${panel.name}\n` +
+    `📦 <code>${row.name ?? deployId}</code>\n\n` +
+    `📍 منطقه: <b>${railwayRegionLabel(row.region)}</b>\n` +
+    `💤 Serverless: ${state(row.sleep_application)}\n` +
+    `🌐 Outbound IPv6: ${state(row.ipv6_egress)}\n` +
+    `⚡️ CDN Caching: ${state(row.cdn_enabled)}\n\n` +
+    'برای تغییر، گزینه‌ها را بزنید.\n<i>تغییر منطقه روی پنل‌هایی که Volume دارند کمی طول می‌کشد.</i>'
+
+  // Compare canonically: a record written before Railway renamed its regions
+  // still holds the short code and must still show as the selected one.
+  const currentRegion = resolveRailwayRegion(row.region) ?? row.region
+  // The payload carries the region's short `code`, never its id: Telegram caps
+  // `callback_data` at 64 bytes and drops the *whole* keyboard when one button
+  // exceeds it, so `srvset:g:<36-char id>:europe-west4-drams3a` (66 bytes) meant
+  // this screen never rendered and the Netherlands was unselectable.
+  const regionButtons: TgButton[] = RAILWAY_REGIONS.map((r) => ({
+    text: `${r.id === currentRegion ? '✅ ' : ''}📍 ${r.label}`,
+    callback_data: `srvset:g:${deployId}:${r.code}`,
+  }))
+  const rows: TgButton[][] = []
+  for (let i = 0; i < regionButtons.length; i += 2) rows.push(regionButtons.slice(i, i + 2))
+  rows.push([{ text: `💤 Serverless: ${state(row.sleep_application)}`, callback_data: `srvset:t:${deployId}:s` }])
+  rows.push([{ text: `🌐 IPv6: ${state(row.ipv6_egress)}`, callback_data: `srvset:t:${deployId}:6` }])
+  rows.push([{ text: `⚡️ CDN: ${state(row.cdn_enabled)}`, callback_data: `srvset:t:${deployId}:c` }])
+  rows.push([{ text: '🖥 سرورها', callback_data: 'l:servers:0' }, homeButton()])
+  return { text, keyboard: { inline_keyboard: rows } }
+}
+
 export function helpScreen(): Screen {
   return {
     text:
       '📖 <b>راهنمای ربات استقرار</b>\n\n' +
-      'این ربات <b>عمومی و فقط برای استقرار ورکر Mili</b> است. هیچ بخش مدیریت پنل (داشبورد، کاربران، تنظیمات) در آن نیست.\n\n' +
+      'این ربات <b>عمومی و فقط برای استقرار</b> است: ورکر کلودفلر بسازید یا پنل را روی Railway/Render بالا بیاورید. هیچ بخش مدیریت پنل (داشبورد، کاربران، تنظیمات) در آن نیست.\n\n' +
       '<b>دستورات</b>\n' +
       '/start — شروع و منوی اصلی\n' +
-      '/deploy — استقرار ورکر Mili (ویزارد)\n' +
+      '/deploy — استقرار ورکر یا پنل Railway/Render (ویزارد)\n' +
       '/profile — توکن و لینک اختصاصی شما\n' +
       '/quickstart — چند قدم تا اولین استقرار\n' +
       '/workers — لیست ورکرهای خودتان\n' +
+      '/panels — کاتالوگ پنل‌ها\n' +
+      '/servers — پنل‌های Railway و Render شما\n' +
       '/tokens — توکن‌ها (افزودن/غیرفعال‌کردن/حذف از همین‌جا)\n' +
       '/config &lt;name&gt; — لینک پنل و ساب یک ورکر\n' +
       '/sub &lt;name&gt; — لینک ساب\n' +
@@ -509,7 +714,7 @@ export function helpScreen(): Screen {
       '• دکمهٔ «📋 کپی …» لینک را به‌صورت متن کدشده می‌فرستد؛ با یک لمس کپی می‌شود.',
     keyboard: {
       inline_keyboard: [
-        [{ text: '👤 پروفایل من', callback_data: 'n:profile' }, { text: '📋 ورکرها', callback_data: 'l:workers:0' }],
+        [{ text: '🧩 پنل‌های آماده', callback_data: 'l:panels:0' }, { text: '👤 پروفایل من', callback_data: 'n:profile' }],
         [homeButton()],
       ],
     },
@@ -523,11 +728,16 @@ interface WizardData extends Record<string, unknown> {
   /** Cloudflare branch — worker execution method. */
   method?: 'workers' | 'pages'
   source?: string
-  /** Row id + name of the Cloudflare token the deploy runs with. */
+  /** Row id + name of whichever token the deploy runs with (CF/Railway/Render). */
   tokenId?: string
   tokenName?: string
   name?: string
   uuid?: string
+  /** Railway/Render branch — destination platform + catalog panel id. */
+  target?: 'railway' | 'render'
+  panel?: string
+  /** "Deploy any GitHub repository" — the URL the user pasted. */
+  sourceUrl?: string
 }
 
 function randomName(): string {
@@ -542,41 +752,89 @@ export function deployStartScreen(): Screen {
   return {
     text:
       '🚀 <b>استقرار جدید</b>\n\n' +
-      'روش اجرا را انتخاب کنید:\n\n' +
-      '⚡ <b>ورکر کلودفلر (Workers)</b> — ورکر روی حساب خودتان، با پنل داخلی، ساب و D1 خودکار.\n' +
-      '📄 <b>ورکر کلودفلر (Pages)</b> — همان منابع روی پروژهٔ Pages؛ برای دسترسی بدون فیلترشکن دامنهٔ شخصی به آن وصل کنید.\n\n' +
-      'منبع استقرار همیشه مخزن Mili است.',
+      'چه چیزی مستقر کنیم؟\n\n' +
+      '⚡ <b>ورکر کلودفلر (Workers)</b> — ورکر روی حساب خودتان، با پنل داخلی، ساب و KV خودکار.\n' +
+      '📄 <b>ورکر کلودفلر (Pages)</b> — همان منابع روی پروژهٔ Pages؛ برای دسترسی بدون فیلترشکن دامنهٔ شخصی به آن وصل کنید.\n' +
+      '🏗 <b>پنل روی Railway</b> — پنل‌های کاتالوگ با دامنهٔ رایگان <code>*.up.railway.app</code>.\n' +
+      '☁️ <b>پنل روی Render</b> — همان پنل‌ها روی Render.com.\n\n' +
+      'هر دو محیط Workers و Pages همهٔ منابع فهرست را مستقر می‌کنند — انتخاب با خودتان است.',
     keyboard: {
       inline_keyboard: [
         [{ text: '⚡ ورکر کلودفلر (Workers)', callback_data: 'dpl:m:workers' }],
         [{ text: '📄 ورکر کلودفلر (Pages)', callback_data: 'dpl:m:pages' }],
+        [{ text: '🏗 پنل روی Railway', callback_data: 'dpl:T:railway' }, { text: '☁️ Render', callback_data: 'dpl:T:render' }],
         [backButton('n:menu')],
       ],
     },
   }
 }
 
-export function deploySourceScreen(): Screen {
-  // The catalog holds exactly one source, and so does this screen: the bot can
-  // never offer something the site or the mini app does not deploy.
-  const source =
-    autoWorkerSources().find((s) => s.id === MILI_SOURCE_ID) ?? autoWorkerSources()[0]
+/** Railway/Render branch — pick a panel from the shared catalog. */
+export function deployPanelScreen(data: WizardData): Screen {
+  const target = data.target === 'render' ? 'render' : 'railway'
+  const panels = panelsForTarget(target)
+  const keyboard: TgButton[][] = panels.map((p) => [{ text: `🧩 ${p.name}`, callback_data: `dpl:p:${p.id}` }])
+  keyboard.push([backButton('dpl:start', '🔙 روش استقرار')])
   return {
     text:
-      '<b>مرحلهٔ ۲ از ۴ — منبع ورکر</b>\n\n' +
-      `• <b>${source.name}</b>\n  <i>${source.description}</i>\n\n` +
-      `📦 مخزن: <code>${source.repo}</code>\n` +
-      'فایل مستقیم از آخرین کامیت همین مخزن گرفته می‌شود و پیش از آپلود با چک‌سام بررسی می‌گردد.',
-    keyboard: {
-      inline_keyboard: [
-        [{ text: '🟢 ادامه با Mili', callback_data: `dpl:s:${source.id}`, style: 'success' }],
-        [backButton('dpl:start', '🔙 روش اجرا')],
-      ],
-    },
+      `<b>استقرار پنل روی ${target === 'render' ? 'Render' : 'Railway'} — انتخاب پنل</b>\n\n` +
+      panels
+        .map((p) => {
+          const verified = panelVerifiedLabel(p)
+          return `• <b>${p.name}</b> — <i>${p.tagline}</i>${verified ? `\n  ${verified}` : ''}`
+        })
+        .join('\n'),
+    keyboard: { inline_keyboard: keyboard },
   }
 }
 
+export function deploySourceScreen(): Screen {
+  // The exact same list the site and the mini app show (one catalog,
+  // `shared/worker-sources.ts`) plus the "any GitHub repository" entry — so the
+  // bot can never offer a different set of sources than the web wizard.
+  const sources = autoWorkerSources()
+  // Mili leads the list (the catalog puts it first) and is the only green
+  // button here: Telegram's palette has no arbitrary hex, so `success` — the
+  // green every client theme ships — plus the 🟢 marker is the neon-green
+  // look the owner asked for, and it stays readable in light and dark.
+  const keyboard: TgButton[][] = sources.map((s) => [
+    s.id === 'milios'
+      ? { text: '🟢 Mili', callback_data: `dpl:s:${s.id}`, style: 'success' }
+      : { text: `🧬 ${s.name}`, callback_data: `dpl:s:${s.id}` },
+  ])
+  keyboard.push([{ text: '🐙 از هر مخزن گیت‌هاب — آدرس را می‌دهم', callback_data: 'dpl:s:github' }])
+  let text = '<b>مرحلهٔ ۲ از ۴ — منبع ورکر</b>\n\n'
+  for (const s of sources) text += `• <b>${s.name}</b>\n  <i>${s.description}</i>\n`
+  text += '• <b>از هر مخزن گیت‌هاب</b>\n  <i>آدرس مخزن یا خود فایل ورکر را می‌فرستید — چک‌سام همان ریویژن بررسی می‌شود و فایل ناقص مستقر نمی‌شود.</i>\n'
+  keyboard.push([backButton('dpl:start', '🔙 روش اجرا')])
+  return { text, keyboard: { inline_keyboard: keyboard } }
+}
+
 export async function deployTokenScreen(ctx: ScreenCtx, data: WizardData): Promise<Screen> {
+  // Railway/Render branch — the platform token decides where the panel lands.
+  if (data.target === 'railway' || data.target === 'render') {
+    const table = data.target === 'railway' ? 'railway_tokens' : 'render_tokens'
+    const label = data.target === 'railway' ? 'Railway' : 'Render'
+    const ts = await ctx.env.DB.prepare(`SELECT id, name FROM ${table} WHERE user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 20`)
+      .bind(ctx.userId).all<{ id: string; name: string }>()
+    if (!ts.results.length) {
+      return {
+        text: `🔑 <b>توکن ${label} لازم است</b>\n\nروی این حساب هیچ توکن فعال ${label}ی ثبت نشده است. همین‌جا اضافه کنید — توکن روی حساب خودتان ذخیره می‌شود و به هیچ حساب دیگری وصل نیست.`,
+        keyboard: {
+          inline_keyboard: [
+            [{ text: `➕ افزودن توکن ${label}`, callback_data: `tok:add:${data.target}:dpl` }],
+            [{ text: '🌐 مدیریت توکن‌ها در پنل وب', url: `${ctx.origin}/#/tokens` }],
+            [backButton('dpl:p:', '🔙 انتخاب پنل')],
+          ],
+        },
+      }
+    }
+    const keyboard: TgButton[][] = ts.results.map((t) => [{ text: `🔑 ${t.name}`, callback_data: `dpl:t:${t.id}` }])
+    keyboard.push([{ text: `➕ افزودن توکن ${label}`, callback_data: `tok:add:${data.target}:dpl` }])
+    keyboard.push([backButton('dpl:p:', '🔙 انتخاب پنل')])
+    return { text: `<b>توکن ${label}</b>\n\nاستقرار پنل با این حساب انجام می‌شود؛ یکی را انتخاب کنید (این توکن‌ها فقط مال حساب خودتان هستند):`, keyboard: { inline_keyboard: keyboard } }
+  }
+
   const ts = await ctx.env.DB.prepare("SELECT id, name FROM cf_tokens WHERE user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 20")
     .bind(ctx.userId).all<{ id: string; name: string }>()
   if (!ts.results.length) {
@@ -598,7 +856,32 @@ export async function deployTokenScreen(ctx: ScreenCtx, data: WizardData): Promi
 }
 
 export function deployConfirmScreen(data: WizardData, uuid: string): Screen {
-  const source = sourceName(data.source)
+  // Railway/Render branch — panel + platform + token summary.
+  if (data.target === 'railway' || data.target === 'render') {
+    const panel = resolvePanel(data.panel)
+    const label = data.target === 'railway' ? 'Railway' : 'Render'
+    return {
+      text:
+        `<b>تأیید نهایی — پنل روی ${label}</b>\n\n` +
+        `🧩 پنل: <b>${panel.name}</b>\n` +
+        `📦 نام پروژه: <code>${data.name ?? ''}</code>\n` +
+        `🔑 توکن: <code>${data.tokenName ?? ''}</code>\n\n` +
+        'رمز ادمین به‌صورت تصادفی ساخته و به‌عنوان متغیر محیطی سرویس ست می‌شود؛ بعد از آماده‌شدن فقط همین‌جا یک‌بار نمایش داده می‌شود.\n' +
+        'با تأیید، استقرار شروع می‌شود و نتیجه همین‌جا اعلام خواهد شد.',
+      keyboard: {
+        inline_keyboard: [
+          [{ text: '✅ شروع استقرار پنل', callback_data: 'dpl:go' }],
+          [{ text: '✏️ تغییر نام', callback_data: 'dpl:name' }],
+          [backButton('dpl:p:', '❌ لغو / تغییر پنل')],
+        ],
+      },
+    }
+  }
+
+  const source =
+    data.source === 'github'
+      ? `از هر مخزن گیت‌هاب — ${data.sourceUrl ?? ''}`
+      : sourceName(data.source)
   return {
     text:
       '<b>مرحلهٔ ۴ از ۴ — تأیید نهایی</b>\n\n' +
@@ -669,6 +952,8 @@ export async function routeCallback(args: RouterArgs): Promise<Screen | null> {
     if (a === 'profile' || a === 'status') return profileScreen(ctx)
     if (a === 'recover') return recoverScreen(ctx)
   }
+  if (kind === 'l' && a === 'panels') return panelsScreen(Number(b ?? 0))
+  if (kind === 'p') return panelScreen(a ?? '', args.origin)
 
   // ── Everything below is open to every user: this bot is a public deployer ──
 
@@ -709,6 +994,7 @@ export async function routeCallback(args: RouterArgs): Promise<Screen | null> {
     const page = Number(b ?? 0)
     if (a === 'workers') return workersScreen(ctx, page)
     if (a === 'configs') return configsScreen(ctx, page)
+    if (a === 'servers') return serversScreen(ctx, page)
   }
   if (kind === 'w') return workerScreen(ctx, a ?? '')
 
@@ -717,6 +1003,86 @@ export async function routeCallback(args: RouterArgs): Promise<Screen | null> {
   if (kind === 'rc') return a ? recoveryScreen(env, args.userId, a) : recoverScreen(ctx)
   if (kind === 'upd') return updateScreen(env, args.userId, a ?? '')
 
+  // Live status check for a Railway/Render panel deploy started in the wizard.
+  if (kind === 'srv') {
+    const platform = a === 'render' ? 'render' : 'railway'
+    const id = b ?? ''
+    const watched: PanelWatchResult = await watchPanelDeploy(env, args.userId, platform, id)
+    if (watched.state === 'live') {
+      const kb: TgButton[][] = [[{ text: `🔐 باز کردن پنل ${watched.panelName}`, url: `${watched.url}${watched.panelPath}` }], [{ text: '🖥 سرورها', callback_data: 'l:servers:0' }], [homeButton()]]
+      let text =
+        `🟢 <b>پنل ${watched.panelName} زنده است</b>\n\n` +
+        `🔗 <code>${watched.url}${watched.panelPath}</code>\n`
+      if (watched.firstLive && watched.adminUsername) {
+        text +=
+          `\n👤 ادمین: <code>${watched.adminUsername}</code>\n🔐 رمز: <code>${watched.adminPassword ?? '—'}</code>\n\n` +
+          '⚠️ این رمز فقط همین‌جا نمایش داده می‌شود — ذخیره‌اش کنید.'
+      } else {
+        text += '\n⏳ بوت‌استرپ ادمین قبلاً انجام شده است.'
+      }
+      // What the app applied on the deployment itself right after it answered
+      // (region, panel switches) — reported instead of left implicit.
+      if (watched.settingsNote) text += `\n\n⚙️ ${watched.settingsNote}`
+      return { text, keyboard: { inline_keyboard: kb } }
+    }
+    if (watched.state === 'failed') {
+      return {
+        text: `❌ <b>استقرار ناموفق بود</b>\n\nوضعیت Railway/Render: <code>${watched.status}</code>\nاز داشبورد پلتفرم لاگها را ببینید و دوباره تلاش کنید.`,
+        keyboard: { inline_keyboard: [[{ text: '🚀 استقرار جدید', callback_data: 'dpl:start' }], [{ text: '🖥 سرورها', callback_data: 'l:servers:0' }], [homeButton()]] },
+      }
+    }
+    return {
+      text: `⏳ <b>هنوز در حال استقرار است…</b>\n\nوضعیت: <code>${watched.status}</code>\n\nچند لحظه دیگر دوباره «بررسی وضعیت» را بزنید.`,
+      keyboard: { inline_keyboard: [[{ text: '🔄 بررسی دوباره', callback_data: `srv:${platform}:${id}` }], [{ text: '🖥 سرورها', callback_data: 'l:servers:0' }], [homeButton()]] },
+    }
+  }
+
+  // ── Service settings for a Railway deployment (region, Serverless, IPv6, CDN) ──
+  if (kind === 'srvset') {
+    const parts = args.data.split(':')
+    const action = parts[1] ?? 'o'
+    const deployId = parts[2] ?? ''
+    if (!deployId) return serversScreen(ctx, 0)
+    // Any non-`o` action first applies the change, then the screen re-renders
+    // from the record the engine just updated.
+    if (action === 'g' || action === 't') {
+      const current = await env.DB.prepare('SELECT sleep_application, ipv6_egress, cdn_enabled FROM railway_deploys WHERE id = ? AND user_id = ?')
+        .bind(deployId, args.userId)
+        .first<{ sleep_application: number | null; ipv6_egress: number | null; cdn_enabled: number | null }>()
+      if (!current) return serversScreen(ctx, 0)
+      const patch: PanelSettingsPatch = {}
+      // A short region code from the button, or a full region id from a keyboard
+      // that was sent before the payload shrank — both resolve to one region.
+      if (action === 'g') patch.region = railwayRegionFromCode(parts[3])?.id ?? parts[3] ?? ''
+      if (action === 't') {
+        const field = parts[3]
+        if (field === 's') patch.sleepApplication = !current.sleep_application
+        if (field === '6') patch.ipv6Egress = !current.ipv6_egress
+        if (field === 'c') patch.cdnEnabled = !current.cdn_enabled
+      }
+      const applied = await updatePanelSettings(env, args.userId, 'railway', deployId, patch)
+      if (!applied.ok) {
+        return {
+          text: `❌ <b>تغییر تنظیمات ناموفق بود</b>\n\n⚠️ ${applied.error}`,
+          keyboard: { inline_keyboard: [[{ text: '🔙 تنظیمات', callback_data: `srvset:o:${deployId}` }], [homeButton()]] },
+        }
+      }
+      // Tell the truth about what Railway confirmed: a region change that was
+      // applied also started the deployment that moves the container, and a
+      // caveat (applied but not yet in effect) is never hidden.
+      if (applied.warning) return serverSettingsScreen(env, args.userId, deployId, `⚠️ ${applied.warning}`)
+      if (action === 'g' && applied.region) {
+        return serverSettingsScreen(
+          env,
+          args.userId,
+          deployId,
+          `✅ منطقه روی <b>${railwayRegionLabel(applied.region)}</b> ثبت شد` +
+            (applied.redeployId ? ' و استقرار تازه برای اعمال آن شروع شد.' : '.'),
+        )
+      }
+    }
+    return serverSettingsScreen(env, args.userId, deployId)
+  }
 
   if (kind === 'cp') {
     const d = await env.DB.prepare('SELECT id, name, worker_url, panel_url, sub_url, uuid, custom_path, worker_source FROM deployments WHERE id = ? AND user_id = ?')
@@ -772,6 +1138,35 @@ async function deployWizard(args: RouterArgs, a: string, b: string): Promise<Scr
     return deployStartScreen()
   }
 
+  // ── Railway/Render panel branch ──
+  if (a === 'T') {
+    data.target = b === 'render' ? 'render' : 'railway'
+    data.panel = undefined
+    data.tokenId = undefined
+    data.name = undefined
+    await saveSession(env, args.userId, args.telegramId, { state: 'deploy', data })
+    return deployPanelScreen(data)
+  }
+  if (a === 'p' && data.target) {
+    const panel = resolvePanel(b)
+    if (!panel.targets.includes(data.target)) return deployPanelScreen(data)
+    data.panel = panel.id
+    await saveSession(env, args.userId, args.telegramId, { state: 'deploy', data })
+    return deployTokenScreen(ctx, data)
+  }
+  if (a === 't' && data.target && data.panel) {
+    const table = data.target === 'railway' ? 'railway_tokens' : 'render_tokens'
+    const token = await env.DB.prepare(`SELECT id, name FROM ${table} WHERE id = ? AND user_id = ? AND status = 'active'`)
+      .bind(b, args.userId)
+      .first<{ id: string; name: string }>()
+    if (!token) return deployTokenScreen(ctx, data)
+    data.tokenId = token.id
+    data.tokenName = token.name
+    data.name = data.name ?? randomName()
+    await saveSession(env, args.userId, args.telegramId, { state: 'deploy', data })
+    return deployConfirmScreen(data, String(data.uuid ?? ''))
+  }
+
   // ── Shared steps ──
   if (a === 'name') {
     await saveSession(env, args.userId, args.telegramId, { state: 'await_name', data })
@@ -790,9 +1185,22 @@ async function deployWizard(args: RouterArgs, a: string, b: string): Promise<Scr
   }
   if (a === 's') {
     if (!data.method) return deployStartScreen()
-    // One source only: whatever id the keyboard carried, the engine deploys Mili.
-    if (b !== MILI_SOURCE_ID) return deploySourceScreen()
-    data.source = MILI_SOURCE_ID
+    // "Any GitHub repository": the URL is collected in the next message, the
+    // same way the site's wizard takes it.
+    if (b === 'github') {
+      await saveSession(env, args.userId, args.telegramId, { state: 'await_github_url', data })
+      return {
+        text:
+          '🐙 <b>مخزن گیت‌هاب</b>\n\n' +
+          'آدرس مخزن یا فایل ورکر را بفرستید؛ برای نمونه:\n' +
+          '<code>https://github.com/owner/repo</code>\n' +
+          '<code>https://github.com/owner/repo/blob/main/_worker.js</code>\n\n' +
+          'فایل باید یک ماژول تک‌فایلی آماده باشد و با چک‌سام رسمی همان ریویژن بررسی می‌شود.',
+        keyboard: { inline_keyboard: [[backButton('dpl:start', '❌ لغو')]] },
+      }
+    }
+    data.source = b || 'edgetunnel'
+    data.sourceUrl = undefined
     await saveSession(env, args.userId, args.telegramId, { state: 'deploy', data })
     return deployTokenScreen(ctx, data)
   }
@@ -816,6 +1224,39 @@ async function deployWizard(args: RouterArgs, a: string, b: string): Promise<Scr
   }
 
   if (a === 'go') {
+    // Panel branch: Railway or Render via the shared engine.
+    if (data.target && data.panel && data.tokenId && data.name) {
+      const started: StartPanelDeployResult = await startPanelDeploy(env, {
+        userId: args.userId,
+        tokenId: data.tokenId,
+        name: data.name,
+        panel: resolvePanel(data.panel),
+      })
+      await clearSession(env, args.userId, args.telegramId)
+      if (!started.ok) {
+        return {
+          text: `❌ <b>استقرار پنل شروع نشد</b>\n\n${started.error}`,
+          keyboard: { inline_keyboard: [[{ text: '🔁 تلاش دوباره', callback_data: 'dpl:start' }], [homeButton()]] },
+        }
+      }
+      const label = started.platform === 'render' ? 'Render' : 'Railway'
+      return {
+        text:
+          `🚀 <b>استقرار پنل روی ${label} شروع شد</b>\n\n` +
+          `🧩 ${resolvePanel(data.panel).name}\n` +
+          `📦 <code>${started.projectName}</code>\n\n` +
+          'پروژه ساخته می‌شود، مخزن پنل متصل و متغیرهای محیطی ست می‌شوند. معمولاً ۲ تا ۵ دقیقه طول می‌کشد؛ به محض آماده‌شدن، نتیجه و رمز ادمین همین‌جا اعلام می‌شود.',
+        keyboard: {
+          inline_keyboard: [
+            [{ text: started.platform === 'render' ? '☁️ داشبورد Render' : '🏗 داشبورد Railway', url: started.dashboardUrl }],
+            [{ text: '🖥 سرورها', callback_data: 'l:servers:0' }, { text: '👤 فضای من', callback_data: 'n:profile' }],
+            [{ text: '🔄 بررسی وضعیت', callback_data: `srv:${started.platform}:${started.id}` }],
+            [homeButton()],
+          ],
+        },
+      }
+    }
+
     // Cloudflare worker branch.
     if (!data.method || !data.source || !data.tokenId || !data.name) return deployStartScreen()
     const initialProgressScreen: Screen = {
@@ -839,6 +1280,7 @@ async function deployWizard(args: RouterArgs, a: string, b: string): Promise<Scr
       cfTokenId: data.tokenId,
       method: data.method,
       workerSource: data.source,
+      sourceUrl: data.source === 'github' ? data.sourceUrl : undefined,
       origin: args.origin,
       notifyChat: String(args.chatId),
       notifyBotToken: cfg.bot_token,
@@ -902,18 +1344,38 @@ export async function routeText(args: RouterArgs, text: string): Promise<Screen 
       await saveSession(env, args.userId, args.telegramId, { state: 'deploy', data })
       return deployConfirmScreen(data, String(data.uuid ?? crypto.randomUUID()))
     }
+    if (args.session.state === 'await_github_url') {
+      const parsed = parseGithubSourceUrl(text)
+      if (!parsed.ok) {
+        return {
+          text: `❌ ${parsed.error}`,
+          keyboard: { inline_keyboard: [[backButton('dpl:start', '❌ لغو')]] },
+        }
+      }
+      // The trimmed text is kept verbatim (branch/path included), exactly like
+      // the site's wizard: `buildGithubSourceConfig` re-reads it at deploy and
+      // at every update.
+      const data = { ...(args.session.data as WizardData), source: 'github', sourceUrl: text.trim() }
+      await saveSession(env, args.userId, args.telegramId, { state: 'deploy', data })
+      return deployTokenScreen(ctx, data)
+    }
     if (args.session.state === 'await_search') {
       await clearSession(env, args.userId, args.telegramId)
       const q = text.trim().toLowerCase()
       const rows = await env.DB.prepare(
         'SELECT id, name, status FROM deployments WHERE user_id = ? AND name LIKE ? ORDER BY created_at DESC LIMIT 10',
       ).bind(args.userId, `%${q}%`).all<{ id: string; name: string; status: string }>()
+      const panels = PANELS.filter((p) => p.name.toLowerCase().includes(q) || p.repo.toLowerCase().includes(q) || p.id.includes(q))
       let out = `🔍 <b>نتیجهٔ جست‌وجو</b>\n\n`
       const keyboard: TgButton[][] = []
-      if (!rows.results.length) out += 'چیزی پیدا نشد.'
+      if (!rows.results.length && !panels.length) out += 'چیزی پیدا نشد.'
       for (const r of rows.results) {
         out += `📦 ${statusIcon(r.status)} <code>${r.name}</code>\n`
         keyboard.push([{ text: `📦 ${r.name}`, callback_data: `w:${r.id}` }])
+      }
+      for (const p of panels) {
+        out += `🧩 ${panelOriginLabel(p)} <b>${p.name}</b>\n`
+        keyboard.push([{ text: `ℹ️ ${p.name}`, callback_data: `p:${p.id}` }])
       }
       keyboard.push([homeButton()])
       return { text: out, keyboard: { inline_keyboard: keyboard } }
@@ -922,6 +1384,8 @@ export async function routeText(args: RouterArgs, text: string): Promise<Screen 
 
   // Reply-keyboard tabs — open to every user, no access levels.
   if (text === MENU.workers) return workersScreen(ctx, 0)
+  if (text === MENU.panels) return panelsScreen(0)
+  if (text === MENU.servers) return serversScreen(ctx, 0)
   if (text === MENU.tokens) return tokensScreen(ctx)
   if (text === MENU.profile) return profileScreen(ctx)
   if (text === MENU.help) return helpScreen()
@@ -947,15 +1411,17 @@ export async function routeText(args: RouterArgs, text: string): Promise<Screen 
   }
   if (cmd === '/menu') return menuScreen(ctx)
   if (cmd === '/help') return helpScreen()
+  if (cmd === '/panels') return panelsScreen(0)
   if (cmd === '/quickstart') {
     return {
       text:
         '⚡ <b>شروع سریع</b>\n\n' +
         '۱) توکن Cloudflare خودتان را در «🔑 توکن‌ها» همین‌جا اضافه کنید.\n' +
         '۲) در همین ربات /deploy را بزنید.\n' +
-        '۳) روش را انتخاب کنید: Workers یا Pages.\n' +
-        '۴) توکن و نام را انتخاب و تأیید کنید.\n' +
-        '۵) نتیجهٔ استقرار خودکار همین‌جا اعلام می‌شود.',
+        '۳) روش را انتخاب کنید: ورکر کلودفلر، یا پنل روی Railway/Render.\n' +
+        '۴) منبع/پنل، توکن و نام را انتخاب و تأیید کنید.\n' +
+        '۵) نتیجهٔ استقرار خودکار همین‌جا اعلام می‌شود.\n\n' +
+        'استقرار پنل VPS از پنل وب است؛ کاتالوگ کامل در «🧩 پنل‌ها».',
       keyboard: { inline_keyboard: [[{ text: '🚀 استقرار جدید', callback_data: 'dpl:start' }], [homeButton()]] },
     }
   }
@@ -963,6 +1429,7 @@ export async function routeText(args: RouterArgs, text: string): Promise<Screen 
   if (cmd === '/profile' || cmd === '/me') return profileScreen(ctx)
   if (cmd === '/workers') return workersScreen(ctx, 0)
   if (cmd === '/configs') return configsScreen(ctx, 0)
+  if (cmd === '/servers') return serversScreen(ctx, 0)
   if (cmd === '/tokens') return tokensScreen(ctx)
   if (cmd === '/id') return { text: `🆔 شناسهٔ شما: <code>${args.telegramId}</code>`, keyboard: { inline_keyboard: [[{ text: '👤 فضای من', callback_data: 'n:profile' }]] } }
   if (cmd === '/deploy') return deployStartScreen()

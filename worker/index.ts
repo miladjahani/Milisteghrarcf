@@ -2,8 +2,22 @@ import type { Env } from './env'
 import { apiError, json, getUserFromRequest, logActivity, genId, nowIso, safeJsonParse } from './util'
 import { handleSignup, handleLogin, handleLogout, handleMe, handleTelegramLogin, isOwner } from './auth'
 import { reapStaleDeployments, startDeployment, verifyAndHeal } from './deploy'
-import { MILI_SOURCE_ID } from '../shared/worker-sources'
 import { handleDeploymentUpdate } from './update'
+import { verifyRailwayToken, RailwayApiError } from './railway'
+import { verifyRenderToken, RenderApiError } from './render'
+import {
+  startPanelDeploy,
+  watchPanelDeploy,
+  listPanelDeploys,
+  forgetPanelDeploy,
+  probePanelHealth,
+  updatePanelDeploy,
+  updatePanelSettings,
+  setPanelAutoUpdate,
+  fetchLatestPanelVersion,
+  autoUpdatePanels,
+  type PanelSettingsPatch,
+} from './panel-deploy'
 import { handleWorkerConfig } from './kvconfig'
 import { handleIpScanner, handleRangeScan } from './scanner'
 import { handleTelegramWebhook } from './telegram'
@@ -11,6 +25,7 @@ import { panelAppUrl, sendMsg, syncBotProfile } from './telegram-core'
 import { ensureSchema } from './schema'
 import { dbHealth, isDbLimitError } from './db'
 import { maybeRunMaintenance, runDbMaintenance } from './db-maintenance'
+import { setPanelSource, syncPanelSource } from './panel-source'
 import { handleOptimizerCreate, handleOptimizerList, handleOptimizerGet, handleOptimizerDelete, serveOptimizerSub } from './optimizer'
 import { handleOptProbe, handleOptPorts, handleOptScanBatch, handleOptSpeedtest } from './probe'
 import { handleGroupCreate, handleGroupList, handleGroupDelete, handleGroupPatch, serveGroupSub } from './subgroups'
@@ -19,6 +34,7 @@ import { handleMemberCreate, handleMemberCreateMany, handleMemberList, handleMem
 import { serveStatusPage, serveMemberBackup } from './status'
 import { exportBackup, importBackup, exportAdminBackup, importAdminBackup } from './backup'
 import { handleSourceSettings, handleSourceNodes } from './sourcebridge'
+import { DEFAULT_PANEL_REPO, DEFAULT_RAILWAY_REGION, panelTcpPorts, railwayRegionLabel, resolvePanel } from '../shared/panels'
 
 interface DeploymentBody {
   name?: string
@@ -26,6 +42,10 @@ interface DeploymentBody {
   custom_path?: string
   method?: 'workers' | 'pages'
   worker_source?: string
+  /** "Deploy from any GitHub repository" — the URL pasted in the wizard. */
+  source_url?: string
+  /** Storage to create for a GitHub source (opt-in; nothing by default). */
+  bindings?: { kv?: boolean; d1?: boolean }
   proxyip?: string
   admin_password?: string
   cf_token_id?: string
@@ -58,6 +78,378 @@ async function deleteToken(env: Env, userId: string, id: string): Promise<Respon
   if (!row) return apiError('توکن پیدا نشد', 404)
   await logActivity(env, userId, 'token_deleted', 'token', row.name)
   return json({ success: true })
+}
+
+// ── Railway tokens & auto-deploy ────────────────────────────────────────────
+
+// Railway tokens are write-once secrets: after a successful save we never return
+// the raw token to the browser again — the UI only sees the last 4 characters.
+
+async function listRailwayTokens(env: Env, userId: string): Promise<Response> {
+  const r = await env.DB.prepare(
+    `SELECT id, name, status, account_name, last_used_at, created_at, substr(token, -4) AS token_tail
+     FROM railway_tokens WHERE user_id = ? ORDER BY created_at DESC`,
+  ).bind(userId).all()
+  return json({ data: r.results })
+}
+
+async function createRailwayToken(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ name?: string; token?: string }>(await request.text().catch(() => ''), {})
+  if (!body.name?.trim() || !body.token?.trim()) return apiError('نام و توکن الزامی است')
+
+  // Validate the token against Railway before storing anything.
+  let account: { name: string; email: string }
+  try {
+    account = await verifyRailwayToken(body.token.trim())
+  } catch (err) {
+    return apiError(err instanceof Error ? err.message : 'توکن Railway نامعتبر است', 400)
+  }
+
+  const id = genId()
+  const accountName = account.email || account.name || null
+  await env.DB.prepare(
+    `INSERT INTO railway_tokens (id, user_id, name, token, status, account_name, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+  )
+    .bind(id, userId, body.name.trim(), body.token.trim(), accountName, nowIso())
+    .run()
+  await logActivity(env, userId, 'railway_token_created', 'token', body.name.trim())
+  return json(
+    {
+      data: {
+        id,
+        name: body.name.trim(),
+        status: 'active',
+        account_name: accountName,
+        token_tail: body.token.trim().slice(-4),
+        last_used_at: null,
+        created_at: nowIso(),
+      },
+    },
+    201,
+  )
+}
+
+async function deleteRailwayToken(env: Env, userId: string, id: string): Promise<Response> {
+  const row = await env.DB.prepare('DELETE FROM railway_tokens WHERE id = ? AND user_id = ? RETURNING name').bind(id, userId).first<{ name: string }>()
+  if (!row) return apiError('توکن پیدا نشد', 404)
+  await logActivity(env, userId, 'railway_token_deleted', 'token', row.name)
+  return json({ success: true })
+}
+
+async function loadRailwayToken(env: Env, userId: string, id: string): Promise<{ id: string; token: string; name: string } | null> {
+  return env.DB.prepare("SELECT id, token, name FROM railway_tokens WHERE id = ? AND user_id = ? AND status = 'active'")
+    .bind(id, userId)
+    .first<{ id: string; token: string; name: string }>()
+}
+
+/** Auto-deploy a catalog panel to Railway: create project + service, start deploy. */
+async function handleRailwayDeploy(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ token_id?: string; name?: string; region?: string; panel?: string }>(await request.text().catch(() => ''), {})
+  // Same validation + creation path the Telegram bot uses (worker/panel-deploy.ts).
+  const started = await startPanelDeploy(env, {
+    userId,
+    tokenId: body.token_id ?? '',
+    name: body.name ?? '',
+    panel: resolvePanel(body.panel),
+    region: body.region,
+  })
+  if (!started.ok) return apiError(started.error, 400)
+  const panel = resolvePanel(body.panel)
+  return json({
+    data: {
+      deploymentId: started.id,
+      projectId: started.projectId ?? started.id,
+      projectUrl: started.dashboardUrl,
+      domain: started.domain,
+      panel: panel.id,
+      panel_name: panel.name,
+      panel_path: panel.panelPath,
+      // The unique name this deployment got (may carry a suffix when the
+      // requested name was already used by another deployment).
+      project_name: started.projectName,
+      // This deployment's own credentials — returned exactly once, here.
+      admin_username: started.adminUsername,
+      admin_password: started.adminPassword,
+      // The region Railway confirmed — the wizard shows this instead of assuming
+      // the requested one was accepted.
+      region: started.region ?? DEFAULT_RAILWAY_REGION,
+      region_label: railwayRegionLabel(started.region ?? DEFAULT_RAILWAY_REGION),
+    },
+  })
+}
+
+// ── Hosted panel registry (the dedicated catalog panel) ──────────────────────
+
+/**
+ * The catalog panel plus every deployment of it this user owns.
+ *
+ * One request feeds the whole "پنل اختصاصی ما" surface: the dashboard card,
+ * the panels tab and the bot all read this shape, so the spec (path, health
+ * path, port, volume) and the deployments can never disagree.
+ */
+async function handlePanelList(env: Env, userId: string, origin: string): Promise<Response> {
+  const panel = resolvePanel(undefined)
+  // The upstream revision is a cached, best-effort hint (GitHub can be slow or
+  // rate limited), so it never blocks or fails the panel list itself.
+  const [deploys, latestVersion] = await Promise.all([
+    listPanelDeploys(env, userId),
+    fetchLatestPanelVersion(panel).catch(() => null),
+  ])
+  return json({
+    data: {
+      panel: {
+        id: panel.id,
+        name: panel.name,
+        tagline: panel.tagline,
+        repo: panel.repo,
+        repoUrl: panel.url,
+        defaultRepo: DEFAULT_PANEL_REPO,
+        port: panel.port,
+        extraPorts: panel.extraPorts ?? [],
+        tcpPorts: panelTcpPorts(panel),
+        panelPath: panel.panelPath,
+        healthPath: panel.healthPath ?? panel.panelPath,
+        origin: panel.origin ?? null,
+        targets: panel.targets,
+        dataVolume: panel.dataVolume ?? null,
+        notes: panel.notes ?? null,
+        lastCommit: panel.lastCommit ?? null,
+        verifiedAt: panel.verifiedAt ?? null,
+      },
+      deploys,
+      origin,
+      latestVersion,
+    },
+  })
+}
+
+/**
+ * Repoint the dedicated panel at a different source repository.
+ *
+ * The panel's address can change at any time, so it is stored in D1 instead of
+ * being baked into the catalog. Every path — Railway, Render, the VPS package,
+ * the upstream version probe, the Telegram bot and the web UI — reads the same
+ * override, so one save here moves the whole installation.
+ */
+async function handlePanelRepo(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ repo?: string }>(await request.text().catch(() => ''), {})
+  const repo = await setPanelSource(env, body.repo ?? '')
+  if (!repo) {
+    return apiError('آدرس مخزن معتبر نیست — قالب باید owner/name باشد (مثلاً miliopi/Lalaland)', 400)
+  }
+  await logActivity(env, userId, 'panel_repo_changed', 'panel', repo)
+  return json({ data: { repo, defaultRepo: DEFAULT_PANEL_REPO, changed: repo !== DEFAULT_PANEL_REPO } })
+}
+
+/** Poll one hosted panel; the live transition bootstraps its admin once. */
+async function handlePanelWatch(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ platform?: string; id?: string }>(await request.text().catch(() => ''), {})
+  const platform = panelPlatformOf(body.platform)
+  if (!platform || !body.id) return apiError('پلتفرم و شناسهٔ استقرار الزامی است')
+  return json({ data: await watchPanelDeploy(env, userId, platform, body.id) })
+}
+
+/** Health-probe a hosted panel from the edge (URL comes from our own record). */
+async function handlePanelHealth(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ platform?: string; id?: string }>(await request.text().catch(() => ''), {})
+  const platform = panelPlatformOf(body.platform)
+  if (!platform || !body.id) return apiError('پلتفرم و شناسهٔ استقرار الزامی است')
+  return json({ data: await probePanelHealth(env, userId, platform, body.id) })
+}
+
+/** Forget a panel record (the service itself keeps running on the platform). */
+async function handlePanelForget(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ platform?: string; id?: string }>(await request.text().catch(() => ''), {})
+  const platform = panelPlatformOf(body.platform)
+  if (!platform || !body.id) return apiError('پلتفرم و شناسهٔ استقرار الزامی است')
+  const forgotten = await forgetPanelDeploy(env, userId, platform, body.id)
+  if (!forgotten.ok) return apiError(forgotten.error, 404)
+  return json({ success: true })
+}
+
+/**
+ * Rebuild a hosted panel from the newest upstream commit — "بروزرسانی به آخرین
+ * نسخه". The panel keeps its domain, volume and admin credentials; only the
+ * code moves to the latest release.
+ */
+async function handlePanelUpdate(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ platform?: string; id?: string }>(await request.text().catch(() => ''), {})
+  const platform = panelPlatformOf(body.platform)
+  if (!platform || !body.id) return apiError('پلتفرم و شناسهٔ استقرار الزامی است')
+  const updated = await updatePanelDeploy(env, userId, platform, body.id)
+  if (!updated.ok) return apiError(updated.error, 400)
+  return json({ data: updated })
+}
+
+/**
+ * Change a running panel's platform settings — region, Serverless, outbound
+ * IPv6 and CDN caching. Returns the refreshed registry so the card in the UI
+ * updates from the server instead of guessing.
+ */
+async function handlePanelSettings(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{
+    platform?: string
+    id?: string
+    region?: string
+    sleepApplication?: boolean
+    ipv6Egress?: boolean
+    cdnEnabled?: boolean
+  }>(await request.text().catch(() => ''), {})
+  const platform = panelPlatformOf(body.platform)
+  if (!platform || !body.id) return apiError('پلتفرم و شناسهٔ استقرار الزامی است')
+  const patch: PanelSettingsPatch = {}
+  if (typeof body.region === 'string') patch.region = body.region
+  if (typeof body.sleepApplication === 'boolean') patch.sleepApplication = body.sleepApplication
+  if (typeof body.ipv6Egress === 'boolean') patch.ipv6Egress = body.ipv6Egress
+  if (typeof body.cdnEnabled === 'boolean') patch.cdnEnabled = body.cdnEnabled
+  if (!Object.keys(patch).length) return apiError('تنظیمی برای تغییر ارسال نشده')
+  const result = await updatePanelSettings(env, userId, platform, body.id, patch)
+  if (!result.ok) return apiError(result.error, 400)
+  return json({
+    data: {
+      deploys: await listPanelDeploys(env, userId),
+      // What Railway actually reports now, plus any non-fatal caveat (a region
+      // that was recorded but could not be taken live yet).
+      region: result.region,
+      region_label: railwayRegionLabel(result.region),
+      redeployId: result.redeployId,
+      warning: result.warning,
+    },
+  })
+}
+
+/** Opt one hosted panel into (or out of) the scheduled latest-version sweep. */
+async function handlePanelAutoUpdate(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ platform?: string; id?: string; enabled?: boolean }>(await request.text().catch(() => ''), {})
+  const platform = panelPlatformOf(body.platform)
+  if (!platform || !body.id) return apiError('پلتفرم و شناسهٔ استقرار الزامی است')
+  const result = await setPanelAutoUpdate(env, userId, platform, body.id, body.enabled !== false)
+  if (!result.ok) return apiError(result.error, 404)
+  return json({ data: result })
+}
+
+/** Narrow a request field to a supported deployment platform. */
+function panelPlatformOf(value?: string): 'railway' | 'render' | null {
+  return value === 'railway' || value === 'render' ? value : null
+}
+
+// ── Render.com tokens & auto-deploy ──────────────────────────────────────────
+
+async function listRenderTokens(env: Env, userId: string): Promise<Response> {
+  const r = await env.DB.prepare(
+    `SELECT id, name, status, account_name, last_used_at, created_at, substr(token, -4) AS token_tail
+     FROM render_tokens WHERE user_id = ? ORDER BY created_at DESC`,
+  ).bind(userId).all()
+  return json({ data: r.results })
+}
+
+async function createRenderToken(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ name?: string; token?: string }>(await request.text().catch(() => ''), {})
+  if (!body.name?.trim() || !body.token?.trim()) return apiError('نام و کلید الزامی است')
+
+  let account: { name: string; email: string }
+  try {
+    account = await verifyRenderToken(body.token.trim())
+  } catch (err) {
+    return apiError(err instanceof Error ? err.message : 'کلید API رندر نامعتبر است', 400)
+  }
+
+  const id = genId()
+  const accountName = account.email || account.name || null
+  await env.DB.prepare(
+    `INSERT INTO render_tokens (id, user_id, name, token, status, account_name, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+  )
+    .bind(id, userId, body.name.trim(), body.token.trim(), accountName, nowIso())
+    .run()
+  await logActivity(env, userId, 'render_token_created', 'token', body.name.trim())
+  return json(
+    {
+      data: {
+        id,
+        name: body.name.trim(),
+        status: 'active',
+        account_name: accountName,
+        token_tail: body.token.trim().slice(-4),
+        last_used_at: null,
+        created_at: nowIso(),
+      },
+    },
+    201,
+  )
+}
+
+async function deleteRenderToken(env: Env, userId: string, id: string): Promise<Response> {
+  const row = await env.DB.prepare('DELETE FROM render_tokens WHERE id = ? AND user_id = ? RETURNING name').bind(id, userId).first<{ name: string }>()
+  if (!row) return apiError('توکن پیدا نشد', 404)
+  await logActivity(env, userId, 'render_token_deleted', 'token', row.name)
+  return json({ success: true })
+}
+
+async function loadRenderToken(env: Env, userId: string, id: string): Promise<{ id: string; token: string; name: string } | null> {
+  return env.DB.prepare("SELECT id, token, name FROM render_tokens WHERE id = ? AND user_id = ? AND status = 'active'")
+    .bind(id, userId)
+    .first<{ id: string; token: string; name: string }>()
+}
+
+/** Auto-deploy a catalog panel to Render.com: create Blueprint service, start deploy. */
+async function handleRenderDeploy(env: Env, userId: string, request: Request): Promise<Response> {
+  const body = safeJsonParse<{ token_id?: string; name?: string; panel?: string }>(await request.text().catch(() => ''), {})
+  // Same validation + creation path the Telegram bot uses (worker/panel-deploy.ts).
+  const started = await startPanelDeploy(env, {
+    userId,
+    tokenId: body.token_id ?? '',
+    name: body.name ?? '',
+    panel: resolvePanel(body.panel),
+  })
+  if (!started.ok) return apiError(started.error, 400)
+  const panel = resolvePanel(body.panel)
+  return json({
+    data: {
+      deployId: started.id,
+      serviceId: started.serviceId,
+      dashboardUrl: started.dashboardUrl,
+      panel: panel.id,
+      panel_name: panel.name,
+      panel_path: panel.panelPath,
+      project_name: started.projectName,
+      admin_username: started.adminUsername,
+      admin_password: started.adminPassword,
+    },
+  })
+}
+
+/** Poll the status of a Render deployment that handleRenderDeploy started. */
+async function handleRenderStatus(env: Env, userId: string, url: URL): Promise<Response> {
+  const deployId = url.searchParams.get('deploy_id') ?? ''
+  if (!deployId) return apiError('شناسه استقرار ناقص است')
+  // Same lifecycle the Telegram bot uses (worker/panel-deploy.ts): on the live
+  // transition the panel admin is bootstrapped once and the owner is notified.
+  const watched = await watchPanelDeploy(env, userId, 'render', deployId)
+  if (watched.state === 'failed') return apiError(`استقرار ناموفق بود (${watched.status})`, 400)
+  return json({
+    data: {
+      status: watched.state === 'live' ? 'LIVE' : watched.status,
+      url: watched.url,
+      setup_done: watched.state === 'live' ? true : undefined,
+    },
+  })
+}
+
+/** Poll the status of a Railway deployment that handleRailwayDeploy started. */
+async function handleRailwayStatus(env: Env, userId: string, url: URL): Promise<Response> {
+  const deploymentId = url.searchParams.get('deployment_id') ?? ''
+  if (!deploymentId) return apiError('شناسه استقرار ناقص است')
+  // Same lifecycle the Telegram bot uses (worker/panel-deploy.ts): on the live
+  // transition the panel admin is bootstrapped once and the owner is notified.
+  const watched = await watchPanelDeploy(env, userId, 'railway', deploymentId)
+  if (watched.state === 'failed') return apiError(`استقرار ناموفق بود (${watched.status})`, 400)
+  return json({
+    data: {
+      status: watched.state === 'live' ? 'SUCCESS' : watched.status,
+      url: watched.url,
+      setup_done: watched.state === 'live' ? true : undefined,
+    },
+  })
 }
 
 // ── Deployments ────────────────────────────────────────────────────────────
@@ -160,8 +552,9 @@ async function createDeployment(env: Env, userId: string, request: Request, ctx:
     uuid: body.uuid ?? '',
     cfTokenId: body.cf_token_id ?? '',
     method: body.method === 'pages' ? 'pages' : 'workers',
-    // Mili is the only deployable source; the engine refuses anything else.
-    workerSource: body.worker_source ?? MILI_SOURCE_ID,
+    workerSource: body.worker_source ?? 'edgetunnel',
+    sourceUrl: body.source_url || undefined,
+    bindings: body.bindings,
     proxyip: body.proxyip || undefined,
     adminPassword: body.admin_password || undefined,
     customPath: body.custom_path || undefined,
@@ -664,6 +1057,37 @@ async function handleRouted(
     if (path === '/api/tokens' && method === 'POST') return await createToken(env, user.id, request)
     if (path.match(/^\/api\/tokens\/[^/]+$/) && method === 'DELETE') return await deleteToken(env, user.id, path.split('/')[3])
 
+    // ── Railway (catalog panel auto-deploy) ──────────────────────────────
+    if (path === '/api/railway/tokens' && method === 'GET') return await listRailwayTokens(env, user.id)
+    if (path === '/api/railway/tokens' && method === 'POST') return await createRailwayToken(env, user.id, request)
+    if (path.match(/^\/api\/railway\/tokens\/[^/]+$/) && method === 'DELETE') return await deleteRailwayToken(env, user.id, path.split('/')[4])
+    if (path === '/api/railway/deploy' && method === 'POST') return await handleRailwayDeploy(env, user.id, request)
+    if (path === '/api/railway/status' && method === 'GET') return await handleRailwayStatus(env, user.id, url)
+
+    // ── Render.com (catalog panel auto-deploy) ───────────────────────────
+    if (path === '/api/render/tokens' && method === 'GET') return await listRenderTokens(env, user.id)
+    if (path === '/api/render/tokens' && method === 'POST') return await createRenderToken(env, user.id, request)
+    if (path.match(/^\/api\/render\/tokens\/[^/]+$/) && method === 'DELETE') return await deleteRenderToken(env, user.id, path.split('/')[4])
+    if (path === '/api/render/deploy' && method === 'POST') return await handleRenderDeploy(env, user.id, request)
+    if (path === '/api/render/status' && method === 'GET') return await handleRenderStatus(env, user.id, url)
+
+    // ── Hosted panel registry (the dedicated catalog panel) ───────────────
+    // Repointing the source is a global change (it drives every deploy, the bot
+    // and the version probe), so only the owner or an admin may do it.
+    if (path === '/api/panels/repo' && method === 'POST') {
+      if (!(await isOwner(env, user.id)) && user.role !== 'admin') {
+        return apiError('تغییر آدرس مخزن پنل فقط برای مالک یا ادمین است', 403)
+      }
+      return await handlePanelRepo(env, user.id, request)
+    }
+    if (path === '/api/panels' && method === 'GET') return await handlePanelList(env, user.id, origin)
+    if (path === '/api/panels/watch' && method === 'POST') return await handlePanelWatch(env, user.id, request)
+    if (path === '/api/panels/health' && method === 'POST') return await handlePanelHealth(env, user.id, request)
+    if (path === '/api/panels/update' && method === 'POST') return await handlePanelUpdate(env, user.id, request)
+    if (path === '/api/panels/settings' && method === 'POST') return await handlePanelSettings(env, user.id, request)
+    if (path === '/api/panels/auto-update' && method === 'POST') return await handlePanelAutoUpdate(env, user.id, request)
+    if (path === '/api/panels/forget' && method === 'POST') return await handlePanelForget(env, user.id, request)
+
     if (path === '/api/deployments' && method === 'GET') return await listDeployments(env, user.id, url, ctx, origin)
     if (path === '/api/deployments' && method === 'POST') return await createDeployment(env, user.id, request, ctx, origin)
     if (path.match(/^\/api\/deployments\/[^/]+$/) && method === 'GET') return await getDeployment(env, user.id, path.split('/')[3], ctx, origin)
@@ -893,6 +1317,9 @@ export default {
         // trigger; it no-ops unless six hours have passed.
         if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(maybeRunMaintenance(env).catch(() => null))
         else await maybeRunMaintenance(env).catch(() => null)
+        // Deploy, version probe and bot all resolve the panel's source through
+        // the shared catalog, so the admin's override is applied first.
+        await syncPanelSource(env)
       }
       const response = await handleRouted(request, env, ctx, path, origin, method)
       return withCors(response, cors)
@@ -928,12 +1355,17 @@ export default {
       (async () => {
         try {
           await ensureSchema(env)
-          // Keep the tables bounded so a big log table does not make every
-          // listing query more expensive than it needs to be.
+          await syncPanelSource(env)
+          // Keep the tables bounded before the version sweep so a big log table
+          // does not make every listing query more expensive than it needs to be.
           const maintenance = await runDbMaintenance(env)
           console.log('db maintenance:', JSON.stringify(maintenance))
+          const summary = await autoUpdatePanels(env)
+          if (summary.updated || summary.failed) {
+            console.log('panel auto-update:', JSON.stringify(summary))
+          }
         } catch (err) {
-          console.error('scheduled maintenance failed:', err)
+          console.error('panel auto-update failed:', err)
         }
       })(),
     )

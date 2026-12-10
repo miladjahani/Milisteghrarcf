@@ -1,31 +1,33 @@
 /**
- * Cloudflare API-token permissions this app needs, plus the template URL that
+ * Cloudflare API-token permissions this panel needs, plus the template URL that
  * pre-fills them in the dashboard.
  *
- * The single deployable source is Mili (`miladjahani/Milizeroooo`), which is a
- * D1-only worker panel: the deploy engine uploads one Worker script, creates one
- * D1 database and (for the Pages method) one Pages project, then reads the
- * account's usage through the GraphQL analytics API. Nothing else is touched.
- *
- * So the token carries exactly those permissions and nothing more:
- *
- *   • Workers Scripts  — upload / read back / delete the script, toggle its
- *                        workers.dev subdomain.
- *   • D1               — create the database, run the schema, read it back.
- *   • Cloudflare Pages — create the project and its first deployment.
- *   • Account Settings — list the account so the deploy knows its id.
- *   • Account Analytics— the usage/quota screens (GraphQL).
- *
- * Deliberately absent: Workers KV (Mili is D1-only), R2, Workers Routes, Zone,
- * Zone Settings, DNS, SSL, Cache and API-token management. A wider token is a
- * bigger blast radius for the user's account and a bigger abuse surface for
- * Cloudflare, and this app never used those permissions for Mili.
- *
- * Every key/type pair below is from Cloudflare's template reference
+ * Every key/type pair below is taken from the list Cloudflare documents for
+ * template URLs
  * (developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/):
- * `[{ "key": "permission_name", "type": "read|edit|…" }]`. A key that is not in
- * that table is silently ignored by the dashboard, and `read`/`edit` are two
- * separate groups — so a resource we both list and write is requested twice.
+ *
+ *   [{ "key": "permission_name", "type": "read|edit|revoke|run|purge" }]
+ *
+ * and the keys themselves are the ones in that page's permission reference
+ * table. Two rules follow from it, and both used to be broken here:
+ *
+ *   • A key that is not in the reference table is simply not applied by the
+ *     dashboard, so the token silently comes out without that permission —
+ *     which is how a user ended up with a token that could not read Workers KV
+ *     (`user_details`, `dns_records`, `cache_purge`, `account` and
+ *     `ssl_and_certificate` no longer exist as keys; the real ones are
+ *     `account_settings`, `dns`, `cache`, `ssl_and_certificates`).
+ *   • `read` and `edit` are separate permission groups. The panel both reads
+ *     and writes the same resources (KV namespaces are *listed* before they are
+ *     written, Pages projects and D1 databases are read back after creation),
+ *     so those keys are requested twice — once per type — exactly like
+ *     Cloudflare's own examples do for DNS.
+ *
+ * The deployed workers need: scripts + KV + routes + R2 + D1 + Pages. The panel
+ * itself additionally needs zone settings (gRPC/WebSockets are switched on for
+ * the grpc/xhttp transports), zone/DNS/SSL/cache for custom domains, account
+ * settings/analytics for the account view, and API-token management for the
+ * token screens, which read the live token list from Cloudflare.
  */
 
 export type CfPermissionType = 'read' | 'edit' | 'revoke' | 'run' | 'purge'
@@ -37,30 +39,51 @@ export interface CfPermission {
 }
 
 /** Name pre-filled in the dashboard's "Token name" field. */
-export const CF_TOKEN_NAME = 'Milizeroooo'
+export const CF_TOKEN_NAME = 'Miliconfig-Pro'
 
 export const CF_TOKEN_PERMISSIONS: CfPermission[] = [
-  // ── The worker itself ───────────────────────────────────────────────────
+  // ── Workers + storage (what a deployment is made of) ─────────────────────
   { key: 'workers_scripts', type: 'read' },
   { key: 'workers_scripts', type: 'edit' },
-  // ── Its database (Mili stores everything in D1) ─────────────────────────
+  { key: 'workers_kv_storage', type: 'read' },
+  { key: 'workers_kv_storage', type: 'edit' },
+  { key: 'workers_routes', type: 'edit' },
+  { key: 'workers_r2', type: 'read' },
+  { key: 'workers_r2', type: 'edit' },
   { key: 'd1', type: 'read' },
   { key: 'd1', type: 'edit' },
-  // ── Pages method ────────────────────────────────────────────────────────
   { key: 'page', type: 'read' },
   { key: 'page', type: 'edit' },
-  // ── Account id + usage quota (read-only) ────────────────────────────────
+  // ── Zone: settings the workers need, records/certificates for domains ────
+  { key: 'zone', type: 'read' },
+  { key: 'zone_settings', type: 'read' },
+  { key: 'zone_settings', type: 'edit' },
+  { key: 'dns', type: 'read' },
+  { key: 'dns', type: 'edit' },
+  { key: 'ssl_and_certificates', type: 'edit' },
+  { key: 'cache', type: 'purge' },
+  // ── Account: the account view + token management ────────────────────────
   { key: 'account_settings', type: 'read' },
   { key: 'account_analytics', type: 'read' },
+  { key: 'account_api_tokens', type: 'read' },
 ]
 
 /** Human labels for the permission chips shown in the UI. */
 const PERMISSION_NAMES: Record<string, string> = {
   workers_scripts: 'Workers Scripts',
+  workers_kv_storage: 'Workers KV Storage',
+  workers_routes: 'Workers Routes',
+  workers_r2: 'Workers R2 Storage',
   d1: 'D1',
   page: 'Cloudflare Pages',
+  zone: 'Zone',
+  zone_settings: 'Zone Settings',
+  dns: 'DNS',
+  ssl_and_certificates: 'SSL and Certificates',
+  cache: 'Cache',
   account_settings: 'Account Settings',
   account_analytics: 'Account Analytics',
+  account_api_tokens: 'API Tokens',
 }
 
 const TYPE_LABELS: Record<CfPermissionType, string> = {
@@ -72,7 +95,7 @@ const TYPE_LABELS: Record<CfPermissionType, string> = {
 }
 
 /**
- * The permission list as display strings (`Workers Scripts:Read+Edit`), in
+ * The permission list as display strings (`Workers KV Storage:Read+Edit`), in
  * the same order as {@link CF_TOKEN_PERMISSIONS}, one entry per key.
  */
 export function cfPermissionLabels(): string[] {
@@ -101,7 +124,7 @@ export function cfPermissionKeyCount(): number {
  * "Continue to summary" → "Create Token".
  *
  * `accountId=*` / `zoneId=all` keep the template valid for whichever account the
- * user picks; the app discovers the real account id from the token itself.
+ * user picks; the panel discovers the real account id from the token itself.
  */
 export function buildCfTokenUrl(): string {
   const encoded = encodeURIComponent(JSON.stringify(CF_TOKEN_PERMISSIONS))

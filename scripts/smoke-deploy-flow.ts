@@ -578,9 +578,8 @@ async function runScenario(
   const zeus = lookupWorkerSource('zeus')
   check('zeus and miliconfigzeus are different projects',
     !!zeus && !!lookupWorkerSource('miliconfigzeus') && zeus.url !== lookupWorkerSource('miliconfigzeus')!.url)
-  check('the catalog lists exactly one deployable source (Mili)',
-    autoWorkerSources().length === 1 && autoWorkerSources()[0]?.id === 'milios',
-    autoWorkerSources().map((s) => s.id).join(', '))
+  check('the panel catalog still lists both removed-then-restored sources',
+    ['nexus', 'miliconfigzeus'].every((id) => autoWorkerSources().some((s) => s.id === id)))
   check('the GitHub mode is not offered as a catalogued source (it needs a URL)',
     autoWorkerSources().every((s) => s.id !== 'github'))
 }
