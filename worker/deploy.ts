@@ -298,7 +298,11 @@ const WORKER_SOURCES: Record<string, WorkerSourceConfig> = {
     // so a foreign file can never be deployed or updated into this worker.
     // `StudioDocs` is the cleaned homepage build; older bundles still carry
     // `MILICONFIG`, so either marker is accepted.
-    expectMarker: 'StudioDocs|MILICONFIG',
+    // The 2026-12-09 build ("Move the panel to TypeScript and rebuild the UI on
+    // an honest root page") carries neither string any more, but it still reads
+    // and writes `admin_path` — a miliconfig-only key that no other source in
+    // this panel has — so the current release passes as well.
+    expectMarker: 'StudioDocs|MILICONFIG|admin_path',
     // Without a database the panel degrades to memory and loses every user on
     // a restart, so a deployment always gets its own D1 database.
     provisionD1: true,
